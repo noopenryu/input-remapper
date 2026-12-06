@@ -1,0 +1,297 @@
+#include "common/key_codes.hpp"
+#include "tui/tui_model.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <linux/input-event-codes.h>
+
+namespace {
+
+umr::AppConfig make_sample_config() {
+    umr::AppConfig cfg;
+    cfg.grab_timeout_ms = 500;
+    cfg.wayland_only = true;
+
+    umr::DeviceProfile mouse;
+    mouse.name = "Logitech MX Master";
+    mouse.vendor_id = 0x046d;
+    mouse.product_id = 0xb034;
+    mouse.enabled = true;
+    mouse.mappings.push_back(umr::MappingRule{
+        .from = {BTN_SIDE},
+        .to = {KEY_LEFTALT, KEY_LEFT},
+        .mode = umr::TriggerMode::Tap,
+        .description = "Browser Back",
+    });
+    mouse.mappings.push_back(umr::MappingRule{
+        .from = {BTN_MIDDLE},
+        .to = {KEY_LEFTMETA},
+        .mode = umr::TriggerMode::Hold,
+        .description = "GNOME Overview",
+    });
+
+    umr::DeviceProfile kbd;
+    kbd.name = "Keychron";
+    kbd.enabled = false;
+    kbd.mappings.push_back(umr::MappingRule{
+        .from = {KEY_CAPSLOCK},
+        .to = {KEY_ESC},
+        .mode = umr::TriggerMode::Hold,
+        .description = "Caps to Esc",
+    });
+
+    cfg.devices.push_back(std::move(mouse));
+    cfg.devices.push_back(std::move(kbd));
+    return cfg;
+}
+
+}  // namespace
+
+TEST_CASE("TuiModel dirty detection, multi-step undo/redo, and selection clamping", "[tui][model]") {
+    umr::TuiModel model(make_sample_config());
+    REQUIRE_FALSE(model.is_dirty());
+    REQUIRE_FALSE(model.can_undo());
+    REQUIRE_FALSE(model.can_redo());
+
+    // Add a mapping on device 0
+    auto add_res = model.add_mapping(0, umr::MappingRule{
+                                            .from = {BTN_EXTRA},
+                                            .to = {KEY_LEFTALT, KEY_RIGHT},
+                                            .mode = umr::TriggerMode::Tap,
+                                            .description = "Browser Forward",
+                                        });
+    REQUIRE(add_res.has_value());
+    REQUIRE(model.is_dirty());
+    REQUIRE(model.can_undo());
+    REQUIRE(model.undo_depth() == 1);
+    REQUIRE(model.selected_mapping() == 2);
+
+    // Delete last mapping -> selection clamps safely
+    auto del_res = model.delete_mapping(0, 2);
+    REQUIRE(del_res.has_value());
+    REQUIRE(model.selected_mapping() == 1);
+    REQUIRE(model.undo_depth() == 2);
+
+    // Undo delete -> restores rule and selection
+    auto u1 = model.undo();
+    REQUIRE(u1.has_value());
+    REQUIRE(model.config().devices[0].mappings.size() == 3);
+    REQUIRE(model.selected_mapping() == 2);
+    REQUIRE(model.can_redo());
+
+    // Undo add -> back to saved baseline, so is_dirty() clears automatically!
+    auto u2 = model.undo();
+    REQUIRE(u2.has_value());
+    REQUIRE(model.config().devices[0].mappings.size() == 2);
+    REQUIRE_FALSE(model.is_dirty());
+    REQUIRE_FALSE(model.can_undo());
+    REQUIRE(model.redo_depth() == 2);
+
+    // Redo restores add, then a new mutation clears redo stack
+    auto r1 = model.redo();
+    REQUIRE(r1.has_value());
+    REQUIRE(model.is_dirty());
+    REQUIRE(model.redo_depth() == 1);
+
+    auto upd_res = model.update_settings(250, true);
+    REQUIRE(upd_res.has_value());
+    REQUIRE_FALSE(model.can_redo());
+
+    // Revert to saved is itself undoable
+    auto rev_res = model.revert_to_saved();
+    REQUIRE(rev_res.has_value());
+    REQUIRE_FALSE(model.is_dirty());
+    REQUIRE(model.can_undo());
+
+    REQUIRE(model.undo().has_value());
+    REQUIRE(model.is_dirty());
+    REQUIRE(model.config().grab_timeout_ms == 250);
+
+    model.mark_saved();
+    REQUIRE_FALSE(model.is_dirty());
+}
+
+TEST_CASE("TuiModel history cap and device deletion clamping", "[tui][model]") {
+    umr::TuiModel model(make_sample_config());
+
+    for (uint32_t i = 1; i <= 60; ++i) {
+        auto res = model.update_settings(i * 10, true);
+        REQUIRE(res.has_value());
+    }
+    REQUIRE(model.undo_depth() == umr::TuiModel::kMaxHistory);
+
+    model.set_selected_device(1);
+    REQUIRE(model.selected_device() == 1);
+    REQUIRE(model.delete_device(1).has_value());
+    REQUIRE(model.selected_device() == 0);
+    REQUIRE(model.delete_device(0).has_value());
+    REQUIRE(model.config().devices.empty());
+    REQUIRE(model.selected_device() == 0);
+    REQUIRE(model.selected_mapping() == 0);
+}
+
+TEST_CASE("TuiModel compute_diff accurately classifies added, modified, and removed items",
+          "[tui][diff]") {
+    umr::TuiModel model(make_sample_config());
+    REQUIRE(model.compute_diff().empty());
+
+    // Modify settings
+    REQUIRE(model.update_settings(750, false).has_value());
+
+    // Modify existing device 1 (enable it)
+    auto kbd = model.config().devices[1];
+    kbd.enabled = true;
+    REQUIRE(model.update_device(1, kbd).has_value());
+
+    // Modify mapping 0 on device 0, remove mapping 1, add a new mapping
+    auto rule0 = model.config().devices[0].mappings[0];
+    rule0.mode = umr::TriggerMode::Hold;
+    REQUIRE(model.update_mapping(0, 0, rule0).has_value());
+    REQUIRE(model.delete_mapping(0, 1).has_value());
+    REQUIRE(model.add_mapping(0, umr::MappingRule{
+                                     .from = {BTN_EXTRA},
+                                     .to = {KEY_LEFTCTRL, KEY_V},
+                                     .mode = umr::TriggerMode::Tap,
+                                     .description = "Paste",
+                                 })
+                .has_value());
+
+    // Add a new device
+    umr::DeviceProfile trackball;
+    trackball.name = "Trackball";
+    trackball.enabled = true;
+    REQUIRE(model.add_device(std::move(trackball)).has_value());
+
+    auto diff = model.compute_diff();
+    REQUIRE_FALSE(diff.empty());
+    REQUIRE(diff.added == 2);     // BTN_EXTRA rule + Trackball device
+    REQUIRE(diff.modified == 4);  // grab_timeout_ms, wayland_only, Keychron enabled, BTN_SIDE rule
+    REQUIRE(diff.removed == 1);   // BTN_MIDDLE rule
+    REQUIRE(diff.total() == 7);
+}
+
+TEST_CASE("Live mapping draft validator checks keys, limits, and duplicate triggers", "[tui][val]") {
+    const auto cfg = make_sample_config();
+    const auto* mouse = &cfg.devices[0];
+
+    // Empty fields
+    auto empty_val = umr::validate_mapping_draft("", "", mouse, std::nullopt);
+    REQUIRE_FALSE(empty_val.can_save());
+    REQUIRE(empty_val.from.empty);
+    REQUIRE(empty_val.to.empty);
+
+    // Unknown key name
+    auto bad_key = umr::validate_mapping_draft("NOT_A_KEY", "CTRL + C", mouse, std::nullopt);
+    REQUIRE_FALSE(bad_key.from.valid);
+    REQUIRE(bad_key.to.valid);
+    REQUIRE_FALSE(bad_key.can_save());
+
+    // Duplicate trigger when adding a new rule
+    auto dup_add = umr::validate_mapping_draft("MOUSE_SIDE", "CTRL + C", mouse, std::nullopt);
+    REQUIRE(dup_add.from.valid);
+    REQUIRE(dup_add.to.valid);
+    REQUIRE(dup_add.duplicate_trigger);
+    REQUIRE_FALSE(dup_add.can_save());
+
+    // Same trigger IS allowed when editing that exact rule index (0)
+    auto self_edit = umr::validate_mapping_draft("BTN_SIDE", "CTRL + C", mouse, size_t{0});
+    REQUIRE(self_edit.from.valid);
+    REQUIRE(self_edit.to.valid);
+    REQUIRE_FALSE(self_edit.duplicate_trigger);
+    REQUIRE(self_edit.can_save());
+
+    // Trigger colliding with OTHER rule (1) while editing index 0 is rejected
+    auto other_dup = umr::validate_mapping_draft("BTN_MIDDLE", "KEY_ESC", mouse, size_t{0});
+    REQUIRE(other_dup.duplicate_trigger);
+    REQUIRE_FALSE(other_dup.can_save());
+
+    // Too many keys in 'from' (> 6)
+    auto too_many = umr::validate_mapping_draft(
+        "KEY_A + KEY_B + KEY_C + KEY_D + KEY_E + KEY_F + KEY_G", "KEY_ESC", mouse, std::nullopt);
+    REQUIRE_FALSE(too_many.from.valid);
+}
+
+TEST_CASE("Live device and settings draft validators", "[tui][val]") {
+    REQUIRE_FALSE(umr::validate_device_draft("   ", "", "").valid);
+    REQUIRE_FALSE(umr::validate_device_draft("Mouse", "0xZZZZ", "").valid);
+    REQUIRE_FALSE(umr::validate_device_draft("Mouse", "-1", "").valid);
+    REQUIRE_FALSE(umr::validate_device_draft("Mouse", "70000", "").valid);
+
+    auto hex_ok = umr::validate_device_draft("", "0x046d", "45108");
+    REQUIRE(hex_ok.valid);
+    REQUIRE(hex_ok.vendor_id == 0x046d);
+    REQUIRE(hex_ok.product_id == 45108);
+
+    REQUIRE_FALSE(umr::validate_settings_draft("").has_value());
+    REQUIRE_FALSE(umr::validate_settings_draft("-5").has_value());
+    REQUIRE_FALSE(umr::validate_settings_draft("10001").has_value());
+    REQUIRE_FALSE(umr::validate_settings_draft("500ms").has_value());
+    REQUIRE(umr::validate_settings_draft(" 500 ").value() == 500);
+}
+
+TEST_CASE("Hardware status and profile matching mirror daemon match_profile semantics",
+          "[tui][hardware]") {
+    const auto cfg = make_sample_config();
+    const auto& mouse_prof = cfg.devices[0];
+    const auto& kbd_prof = cfg.devices[1];
+
+    umr::ipc::DeviceInfo hw_mouse{
+        .path = "/dev/input/event5",
+        .name = "Logitech MX Master 3S",
+        .vendor_id = 0x046d,
+        .product_id = 0xb034,
+        .is_keyboard = false,
+        .is_mouse = true,
+        .grabbed = true,
+        .matched_profile = "Logitech MX Master",
+    };
+    umr::ipc::DeviceInfo hw_kbd{
+        .path = "/dev/input/event3",
+        .name = "keychron k2 pro",
+        .vendor_id = 0x3434,
+        .product_id = 0x0221,
+        .is_keyboard = true,
+        .is_mouse = false,
+        .grabbed = false,
+        .matched_profile = "Keychron",
+    };
+    std::vector<umr::ipc::DeviceInfo> detected{hw_mouse, hw_kbd};
+
+    REQUIRE(umr::device_hardware_status(mouse_prof, false, detected) ==
+            umr::DeviceHardwareStatus::Offline);
+    REQUIRE(umr::device_hardware_status(mouse_prof, true, detected) ==
+            umr::DeviceHardwareStatus::Grabbed);
+    REQUIRE(umr::device_hardware_status(kbd_prof, true, detected) ==
+            umr::DeviceHardwareStatus::Connected);
+
+    umr::DeviceProfile missing;
+    missing.name = "Nonexistent Mouse";
+    REQUIRE(umr::device_hardware_status(missing, true, detected) ==
+            umr::DeviceHardwareStatus::Unplugged);
+
+    REQUIRE(umr::profile_covers_device(cfg, hw_mouse) == "Logitech MX Master");
+    REQUIRE(umr::profile_covers_device(cfg, hw_kbd) == "Keychron");
+}
+
+TEST_CASE("All common mapping presets parse cleanly and pass validate_config", "[tui][presets]") {
+    auto presets = umr::common_mapping_presets();
+    REQUIRE_FALSE(presets.empty());
+
+    for (const auto& p : presets) {
+        auto from_codes = umr::parse_key_combo_string(p.from);
+        auto to_codes = umr::parse_key_combo_string(p.to);
+        REQUIRE(from_codes.has_value());
+        REQUIRE(to_codes.has_value());
+
+        umr::AppConfig cfg;
+        umr::DeviceProfile dev;
+        dev.name = "Test Device";
+        dev.mappings.push_back(umr::MappingRule{
+            .from = *from_codes,
+            .to = *to_codes,
+            .mode = p.mode,
+            .description = std::string(p.description),
+        });
+        cfg.devices.push_back(std::move(dev));
+        REQUIRE(umr::validate_config(cfg).has_value());
+    }
+}

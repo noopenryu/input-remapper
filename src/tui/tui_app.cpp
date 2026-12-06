@@ -3,6 +3,7 @@
 #include "common/key_codes.hpp"
 #include "tui/capture_state.hpp"
 #include "tui/ipc_client.hpp"
+#include "tui/tui_model.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -22,31 +23,68 @@
 namespace umr {
 namespace {
 
+enum class ActivePane {
+    Devices,
+    Mappings,
+};
+
+enum class StatusTone {
+    Info,
+    Success,
+    Warning,
+    Error,
+};
+
 enum class ModalKind {
     None,
     EditMapping,
+    Presets,
     AddDevice,
+    EditDevice,
+    Confirm,
+    SavePreview,
+    UnsavedQuit,
+    Settings,
     Monitor,
+    Help,
 };
 
-struct TuiState {
-    AppConfig config;
+enum class ConfirmAction {
+    DeleteMapping,
+    DeleteDevice,
+    TogglePause,
+    RevertChanges,
+};
+
+enum class BtnTone {
+    Primary,
+    Secondary,
+    Danger,
+};
+
+struct TuiUiState {
+    TuiModel model;
     std::string config_path;
-    bool dirty{false};
-    std::string status_banner{"Ready"};
+    ActivePane active_pane{ActivePane::Devices};
+
+    std::string status_text{"Ready"};
+    StatusTone status_tone{StatusTone::Info};
 
     bool daemon_connected{false};
     ipc::DaemonStatus daemon_status;
     std::vector<ipc::DeviceInfo> detected_devices;
 
-    int selected_device{0};
-    int selected_mapping{0};
     std::vector<std::string> device_labels;
     std::vector<std::string> mapping_labels;
+    std::vector<std::string> detected_labels;
+    std::vector<std::string> preset_labels;
+
+    ftxui::Box devices_box;
+    ftxui::Box mappings_box;
 
     ModalKind modal{ModalKind::None};
 
-    // Edit/Add Mapping Modal fields (main-thread-only)
+    // Edit/Add Mapping Modal
     bool editing_existing{false};
     size_t edit_mapping_index{0};
     std::string form_from;
@@ -58,72 +96,141 @@ struct TuiState {
     int form_mode{0};  // 0 = hold, 1 = tap
     std::string form_error;
 
+    // Presets Modal
+    int selected_preset{0};
+
+    // Add / Edit Device Modal
+    int selected_detected{0};
+    bool editing_device{false};
+    size_t edit_device_index{0};
+    bool dev_form_enabled{true};
+    std::string dev_form_name;
+    std::string dev_form_vid;
+    std::string dev_form_pid;
+    int dev_name_cursor{0};
+    int dev_vid_cursor{0};
+    int dev_pid_cursor{0};
+    std::string dev_form_error;
+
+    // Confirm Modal
+    ConfirmAction confirm_action{ConfirmAction::DeleteMapping};
+    std::string confirm_title;
+    std::vector<std::string> confirm_lines;
+    std::string confirm_ok_label{"Confirm"};
+    BtnTone confirm_ok_tone{BtnTone::Danger};
+    int confirm_btn_idx{0};
+
+    // Save Preview / Unsaved Quit
+    std::string save_modal_error;
+    int save_btn_idx{0};
+    int unsaved_btn_idx{0};
+
+    // Settings Modal
+    std::string settings_timeout_str;
+    int settings_timeout_cursor{0};
+    bool settings_wayland_only{true};
+    std::string settings_error;
+
     // Capture state (main-thread-only via screen.Post)
     CaptureRecorder capture;
     std::string capture_hint;
 
-    // Add Device Modal fields
-    int selected_detected{0};
-    std::vector<std::string> detected_labels;
-    std::string custom_device_name;
-    int custom_dev_cursor{0};
-
     // Monitor Modal state (main-thread-only via screen.Post)
     uint64_t monitor_gen{0};
+    bool monitor_frozen{false};
     std::deque<std::string> monitor_lines;
 };
 
-DeviceProfile* current_device(TuiState& st) {
-    if (st.selected_device < 0 ||
-        static_cast<size_t>(st.selected_device) >= st.config.devices.size()) {
-        return nullptr;
-    }
-    return &st.config.devices[static_cast<size_t>(st.selected_device)];
+void set_status(TuiUiState& st, StatusTone tone, std::string msg) {
+    st.status_tone = tone;
+    st.status_text = std::move(msg);
 }
 
-void rebuild_device_labels(TuiState& st) {
+std::string truncate_pad(std::string_view sv, size_t width) {
+    std::string s(sv);
+    if (s.size() > width) {
+        if (width > 3) {
+            s.resize(width - 3);
+            s += "...";
+        } else {
+            s.resize(width);
+        }
+    }
+    if (s.size() < width) {
+        s.append(width - s.size(), ' ');
+    }
+    return s;
+}
+
+void rebuild_device_labels(TuiUiState& st) {
     st.device_labels.clear();
-    if (st.config.devices.empty()) {
-        st.selected_device = 0;
-        return;
+    const auto& devices = st.model.config().devices;
+    for (const auto& dev : devices) {
+        std::string hw_icon = "·";
+        if (st.daemon_connected) {
+            switch (device_hardware_status(dev, st.daemon_connected, st.detected_devices)) {
+                case DeviceHardwareStatus::Grabbed:
+                    hw_icon = "●";
+                    break;
+                case DeviceHardwareStatus::Connected:
+                    hw_icon = "◐";
+                    break;
+                case DeviceHardwareStatus::Unplugged:
+                    hw_icon = "○";
+                    break;
+                case DeviceHardwareStatus::Offline:
+                    hw_icon = "·";
+                    break;
+            }
+        }
+        std::string state_badge = dev.enabled ? "ON " : "OFF";
+        std::string name = device_display_name(dev);
+        st.device_labels.push_back(
+            std::format("{} [{}] {} ({})", hw_icon, state_badge, name, dev.mappings.size()));
     }
-    for (const auto& dev : st.config.devices) {
-        std::string badge = dev.enabled ? "[ON] " : "[OFF]";
-        std::string label = std::format("{} {} ({})", badge, dev.name, dev.mappings.size());
-        st.device_labels.push_back(std::move(label));
-    }
-    if (st.selected_device >= static_cast<int>(st.device_labels.size())) {
-        st.selected_device = static_cast<int>(st.device_labels.size()) - 1;
-    }
-    if (st.selected_device < 0) {
-        st.selected_device = 0;
-    }
+    st.model.clamp_selections();
 }
 
-void rebuild_mapping_labels(TuiState& st) {
+void rebuild_mapping_labels(TuiUiState& st) {
     st.mapping_labels.clear();
-    const DeviceProfile* dev = current_device(st);
+    const DeviceProfile* dev = st.model.current_device();
     if (dev == nullptr) {
-        st.selected_mapping = 0;
+        st.model.clamp_selections();
         return;
     }
     for (const auto& rule : dev->mappings) {
-        std::string from_str = format_key_combo(rule.from);
-        std::string to_str = format_key_combo(rule.to);
-        std::string mode_str(trigger_mode_to_string(rule.mode));
-        std::string line = std::format("{:<24} -> {:<28} [{}] {}",
-                                       from_str, to_str, mode_str, rule.description);
-        st.mapping_labels.push_back(std::move(line));
+        std::string from_str = truncate_pad(format_key_combo(rule.from), 22);
+        std::string to_str = truncate_pad(format_key_combo(rule.to), 24);
+        std::string mode_str = rule.mode == TriggerMode::Tap ? "TAP " : "HOLD";
+        st.mapping_labels.push_back(
+            std::format("{} -> {} [{}] {}", from_str, to_str, mode_str, rule.description));
     }
-    if (st.selected_mapping >= static_cast<int>(st.mapping_labels.size())) {
-        st.selected_mapping = static_cast<int>(st.mapping_labels.size()) - 1;
+    st.model.clamp_selections();
+}
+
+void rebuild_detected_labels(TuiUiState& st) {
+    st.detected_labels.clear();
+    for (const auto& d : st.detected_devices) {
+        std::string kinds;
+        if (d.is_keyboard) kinds += "KBD ";
+        if (d.is_mouse) kinds += "MOUSE ";
+        std::string tag;
+        if (auto covered = profile_covers_device(st.model.config(), d); covered) {
+            tag = std::format(" [configured: {}]", *covered);
+        }
+        st.detected_labels.push_back(
+            std::format("{} [{:04x}:{:04x}] {}{}",
+                        d.name, d.vendor_id, d.product_id, kinds, tag));
     }
-    if (st.selected_mapping < 0) {
-        st.selected_mapping = 0;
+    if (st.detected_labels.empty()) {
+        st.selected_detected = 0;
+    } else {
+        st.selected_detected =
+            std::clamp(st.selected_detected, 0, static_cast<int>(st.detected_labels.size()) - 1);
     }
 }
 
-void refresh_daemon_state(TuiState& st, const IpcClient& client) {
+void refresh_daemon_state(TuiUiState& st, const IpcClient& client) {
     auto status_res = client.get_status();
     if (status_res) {
         st.daemon_connected = true;
@@ -135,23 +242,105 @@ void refresh_daemon_state(TuiState& st, const IpcClient& client) {
         st.daemon_connected = false;
         st.detected_devices.clear();
     }
+    rebuild_detected_labels(st);
+}
 
-    st.detected_labels.clear();
-    for (const auto& d : st.detected_devices) {
-        std::string kinds;
-        if (d.is_keyboard) kinds += "KBD ";
-        if (d.is_mouse) kinds += "MOUSE ";
-        st.detected_labels.push_back(
-            std::format("{} [{:04x}:{:04x}] {}({})",
-                        d.name, d.vendor_id, d.product_id, kinds, d.path));
+ftxui::ButtonOption make_button_option(BtnTone tone) {
+    using namespace ftxui;
+    ButtonOption opt = ButtonOption::Simple();
+    opt.transform = [tone](const EntryState& s) {
+        Element inner = text(" " + s.label + " ");
+        if (s.focused) {
+            Color bg = Color::Cyan;
+            if (tone == BtnTone::Primary) {
+                bg = Color::Green;
+            } else if (tone == BtnTone::Danger) {
+                bg = Color::Red;
+            }
+            return inner | bold | color(Color::Black) | bgcolor(bg);
+        }
+        if (tone == BtnTone::Primary) {
+            return hbox({text("[") | color(Color::Green),
+                         inner | color(Color::Green) | bold,
+                         text("]") | color(Color::Green)});
+        }
+        if (tone == BtnTone::Danger) {
+            return hbox({text("[") | color(Color::Red),
+                         inner | color(Color::Red),
+                         text("]") | color(Color::Red)});
+        }
+        return hbox({text("[") | dim, inner, text("]") | dim});
+    };
+    return opt;
+}
+
+ftxui::Component make_singleline_input(std::string* content,
+                                       const char* placeholder,
+                                       int* cursor_pos) {
+    using namespace ftxui;
+    InputOption opt = InputOption::Default();
+    opt.multiline = false;
+    opt.cursor_position = cursor_pos;
+    opt.transform = [](InputState s) {
+        if (s.is_placeholder) {
+            s.element |= dim;
+        }
+        if (s.focused) {
+            return hbox({text("▸ ") | color(Color::Cyan) | bold, s.element | flex});
+        }
+        return hbox({text("  "), s.element | flex});
+    };
+    return Input(content, placeholder, std::move(opt));
+}
+
+ftxui::MenuOption make_pane_menu_option(const ActivePane& active_pane,
+                                        ActivePane own_pane,
+                                        std::function<void()> on_change = {}) {
+    using namespace ftxui;
+    MenuOption opt = MenuOption::Vertical();
+    opt.on_change = std::move(on_change);
+    opt.entries_option.transform = [&active_pane, own_pane](const EntryState& s) {
+        const bool pane_focused = (active_pane == own_pane);
+        const std::string prefix = s.active ? "▸ " : "  ";
+        Element row = text(prefix + s.label);
+        if (s.active) {
+            if (pane_focused) {
+                row = row | bold | color(Color::Black) | bgcolor(Color::Cyan);
+            } else {
+                row = row | bold | color(Color::Cyan);
+            }
+        }
+        return row;
+    };
+    return opt;
+}
+
+int modal_to_tab_index(ModalKind kind) {
+    switch (kind) {
+        case ModalKind::None:
+            return 0;
+        case ModalKind::EditMapping:
+            return 1;
+        case ModalKind::Presets:
+            return 2;
+        case ModalKind::AddDevice:
+            return 3;
+        case ModalKind::EditDevice:
+            return 4;
+        case ModalKind::Confirm:
+            return 5;
+        case ModalKind::SavePreview:
+            return 6;
+        case ModalKind::UnsavedQuit:
+            return 7;
+        case ModalKind::Settings:
+            return 8;
+        case ModalKind::Monitor:
+            return 9;
+        case ModalKind::Help:
+            return 10;
     }
-    if (st.detected_labels.empty()) {
-        st.selected_detected = 0;
-    } else if (st.selected_detected >= static_cast<int>(st.detected_labels.size())) {
-        st.selected_detected = static_cast<int>(st.detected_labels.size()) - 1;
-    } else if (st.selected_detected < 0) {
-        st.selected_detected = 0;
-    }
+    return 0;
 }
 
 }  // namespace
@@ -166,8 +355,9 @@ bool is_wayland_session() {
 }
 
 int run_tui(const TuiOptions& opts) {
-    TuiState st;
-    st.config_path = opts.config_path;
+    AppConfig initial_config;
+    std::string initial_status;
+    StatusTone initial_tone = StatusTone::Info;
 
     std::error_code ec;
     if (std::filesystem::exists(opts.config_path, ec)) {
@@ -176,19 +366,31 @@ int run_tui(const TuiOptions& opts) {
             std::println(stderr, "Error loading '{}': {}", opts.config_path, loaded.error());
             return 1;
         }
-        st.config = std::move(*loaded);
-        st.status_banner = std::format("Loaded '{}'", opts.config_path);
+        initial_config = std::move(*loaded);
+        initial_status = std::format("Loaded '{}'", opts.config_path);
     } else {
-        st.config = AppConfig{};
-        st.status_banner =
-            std::format("New config (file '{}' will be created on save)", opts.config_path);
+        initial_status =
+            std::format("New config (will create '{}' on save)", opts.config_path);
     }
 
-    if (st.config.wayland_only && !opts.ignore_wayland_check && !is_wayland_session()) {
+    if (initial_config.wayland_only && !opts.ignore_wayland_check && !is_wayland_session()) {
         std::println(stderr,
                      "ubuntu-mouse-remap is configured for Wayland only (WAYLAND_DISPLAY / "
                      "XDG_SESSION_TYPE=wayland not detected). Pass --ignore-wayland-check to override.");
         return 1;
+    }
+
+    TuiUiState st;
+    st.model = TuiModel(std::move(initial_config));
+    st.config_path = opts.config_path;
+    st.status_text = std::move(initial_status);
+    st.status_tone = initial_tone;
+
+    for (const auto& preset : common_mapping_presets()) {
+        st.preset_labels.push_back(
+            std::format("{:<28} ({} -> {} [{}])",
+                        preset.title, preset.from, preset.to,
+                        trigger_mode_to_string(preset.mode)));
     }
 
     IpcClient client(opts.socket_path);
@@ -206,20 +408,7 @@ int run_tui(const TuiOptions& opts) {
     int active_modal_idx = 0;
     auto set_modal = [&](ModalKind next) {
         st.modal = next;
-        switch (next) {
-            case ModalKind::None:
-                active_modal_idx = 0;
-                break;
-            case ModalKind::EditMapping:
-                active_modal_idx = 1;
-                break;
-            case ModalKind::AddDevice:
-                active_modal_idx = 2;
-                break;
-            case ModalKind::Monitor:
-                active_modal_idx = 3;
-                break;
-        }
+        active_modal_idx = modal_to_tab_index(next);
     };
 
     auto stop_capture = [&] {
@@ -240,233 +429,60 @@ int run_tui(const TuiOptions& opts) {
         screen.Exit();
     };
 
-    // Main panel controls
-    auto device_menu = Menu(&st.device_labels, &st.selected_device);
-    auto mapping_menu = Menu(&st.mapping_labels, &st.selected_mapping);
-
-    auto open_add_mapping = [&] {
-        if (current_device(st) == nullptr) {
-            st.status_banner = "Add a device profile first";
-            return;
-        }
-        stop_capture();
-        st.editing_existing = false;
-        st.form_from.clear();
-        st.form_to.clear();
-        st.form_desc.clear();
-        st.form_from_cursor = 0;
-        st.form_to_cursor = 0;
-        st.form_desc_cursor = 0;
-        st.form_mode = 0;
-        st.form_error.clear();
-        set_modal(ModalKind::EditMapping);
-    };
-
-    auto open_edit_mapping = [&] {
-        DeviceProfile* dev = current_device(st);
-        if (dev == nullptr) {
-            return;
-        }
-        if (dev->mappings.empty() || st.selected_mapping < 0 ||
-            static_cast<size_t>(st.selected_mapping) >= dev->mappings.size()) {
-            return;
-        }
-        stop_capture();
-        const auto& rule = dev->mappings[static_cast<size_t>(st.selected_mapping)];
-        st.editing_existing = true;
-        st.edit_mapping_index = static_cast<size_t>(st.selected_mapping);
-        st.form_from = format_key_combo(rule.from);
-        st.form_to = format_key_combo(rule.to);
-        st.form_desc = rule.description;
-        st.form_from_cursor = static_cast<int>(st.form_from.size());
-        st.form_to_cursor = static_cast<int>(st.form_to.size());
-        st.form_desc_cursor = static_cast<int>(st.form_desc.size());
-        st.form_mode = (rule.mode == TriggerMode::Tap) ? 1 : 0;
-        st.form_error.clear();
-        set_modal(ModalKind::EditMapping);
-    };
-
-    auto delete_mapping = [&] {
-        DeviceProfile* dev = current_device(st);
-        if (dev == nullptr) {
-            return;
-        }
-        if (dev->mappings.empty() || st.selected_mapping < 0 ||
-            static_cast<size_t>(st.selected_mapping) >= dev->mappings.size()) {
-            return;
-        }
-        dev->mappings.erase(dev->mappings.begin() + st.selected_mapping);
-        st.dirty = true;
+    auto sync_labels = [&] {
         rebuild_device_labels(st);
         rebuild_mapping_labels(st);
-        st.status_banner = "Mapping removed (press 's' to save & apply)";
+        rebuild_detected_labels(st);
     };
 
-    auto save_and_reload = [&] {
-        if (auto saved = save_config_atomic(st.config_path, st.config); !saved) {
-            st.status_banner = std::format("Save failed: {}", saved.error());
-            return;
-        }
-        st.dirty = false;
-        if (st.daemon_connected) {
-            if (auto rel = client.reload(st.config_path); !rel) {
-                st.status_banner = std::format("Saved, but daemon reload failed: {}", rel.error());
-                return;
-            }
-            refresh_daemon_state(st, client);
-            st.status_banner = "Saved config and reloaded daemon!";
+    // Main two-pane lists ONLY (no inline action buttons in arrow-key tree)
+    int main_pane_focus_idx = 0;
+    auto dev_menu_opt = make_pane_menu_option(
+        st.active_pane, ActivePane::Devices, [&] {
+            st.model.set_selected_device(st.model.selected_device());
+            rebuild_mapping_labels(st);
+        });
+    dev_menu_opt.entries = &st.device_labels;
+    dev_menu_opt.selected = &st.model.selected_device_ref();
+    auto device_menu = Menu(std::move(dev_menu_opt));
+
+    auto map_menu_opt = make_pane_menu_option(st.active_pane, ActivePane::Mappings);
+    map_menu_opt.entries = &st.mapping_labels;
+    map_menu_opt.selected = &st.model.selected_mapping_ref();
+    auto mapping_menu = Menu(std::move(map_menu_opt));
+
+    auto main_container =
+        Container::Horizontal({device_menu, mapping_menu}, &main_pane_focus_idx);
+
+    auto switch_pane = [&](ActivePane target) {
+        st.active_pane = target;
+        main_pane_focus_idx = (target == ActivePane::Devices) ? 0 : 1;
+        if (target == ActivePane::Devices) {
+            device_menu->TakeFocus();
         } else {
-            st.status_banner = std::format("Saved config to '{}' (daemon offline)", st.config_path);
+            mapping_menu->TakeFocus();
         }
     };
 
-    auto toggle_pause = [&] {
-        if (!st.daemon_connected) {
-            st.status_banner = "Daemon offline";
-            return;
-        }
-        bool next_paused = !st.daemon_status.paused;
-        if (auto res = client.set_paused(next_paused); !res) {
-            st.status_banner = std::format("Pause toggle failed: {}", res.error());
-            return;
-        }
-        refresh_daemon_state(st, client);
-        st.status_banner = next_paused ? "Remapping PAUSED" : "Remapping RESUMED";
-    };
-
-    auto open_add_device = [&] {
-        refresh_daemon_state(st, client);
-        st.custom_device_name.clear();
-        st.custom_dev_cursor = 0;
-        st.selected_detected = 0;
-        set_modal(ModalKind::AddDevice);
-    };
-
-    auto toggle_device_enabled = [&] {
-        DeviceProfile* dev = current_device(st);
-        if (dev == nullptr) {
-            return;
-        }
-        dev->enabled = !dev->enabled;
-        st.dirty = true;
-        rebuild_device_labels(st);
-        st.status_banner =
-            std::format("Device '{}' {}", dev->name, dev->enabled ? "enabled" : "disabled");
-    };
-
-    auto remove_device = [&] {
-        DeviceProfile* dev = current_device(st);
-        if (dev == nullptr) {
-            return;
-        }
-        auto name = dev->name;
-        st.config.devices.erase(st.config.devices.begin() + st.selected_device);
-        st.dirty = true;
-        rebuild_device_labels(st);
-        rebuild_mapping_labels(st);
-        st.status_banner = std::format("Removed profile '{}'", name);
-    };
-
-    auto open_monitor = [&] {
-        if (!st.daemon_connected) {
-            st.status_banner = "Cannot monitor: daemon is offline";
-            return;
-        }
-        stop_capture();
-        const uint64_t gen = ++st.monitor_gen;
-        st.monitor_lines.clear();
-
-        auto res = stream.start_monitor(
-            opts.socket_path,
-            [&st, &screen, &ui_closing, gen](const ipc::MonitorEvent& ev) {
-                if (ui_closing.load(std::memory_order_acquire)) {
-                    return;
-                }
-                screen.Post([&st, &screen, &ui_closing, gen, ev]() {
-                    if (ui_closing.load(std::memory_order_acquire) ||
-                        gen != st.monitor_gen || st.modal != ModalKind::Monitor) {
-                        return;
-                    }
-                    st.monitor_lines.push_back(
-                        std::format("[{}] {} -> {}", ev.device_name, ev.input_desc, ev.output_desc));
-                    while (st.monitor_lines.size() > 50) {
-                        st.monitor_lines.pop_front();
-                    }
-                    screen.PostEvent(Event::Custom);
-                });
-            },
-            [&st, &screen, &ui_closing, gen](const std::string& err) {
-                if (ui_closing.load(std::memory_order_acquire)) {
-                    return;
-                }
-                screen.Post([&st, &screen, &ui_closing, gen, err]() {
-                    if (ui_closing.load(std::memory_order_acquire) ||
-                        gen != st.monitor_gen || st.modal != ModalKind::Monitor) {
-                        return;
-                    }
-                    st.monitor_lines.push_back(std::format("! {}", err));
-                    screen.PostEvent(Event::Custom);
-                });
-            });
-        if (!res) {
-            st.status_banner = res.error();
-            return;
-        }
-        set_modal(ModalKind::Monitor);
-    };
-
-    // Main buttons
-    auto btn_add_dev = Button("+ Device", open_add_device);
-    auto btn_toggle_dev = Button("Enable/Disable", toggle_device_enabled);
-    auto btn_del_dev = Button("- Device", remove_device);
-
-    auto btn_add_map = Button("Add [a]", open_add_mapping);
-    auto btn_edit_map = Button("Edit [e]", open_edit_mapping);
-    auto btn_del_map = Button("Delete [d]", delete_mapping);
-    auto btn_save = Button("Save & Apply [s]", save_and_reload);
-    auto btn_pause = Button("Pause/Resume [p]", toggle_pause);
-    auto btn_monitor = Button("Monitor [m]", open_monitor);
-    auto btn_quit = Button("Quit [q]", [&] { request_exit(); });
-
-    auto main_container = Container::Vertical({
-        Container::Horizontal({
-            Container::Vertical({
-                device_menu,
-                Container::Horizontal({btn_add_dev, btn_toggle_dev, btn_del_dev}),
-            }),
-            Container::Vertical({
-                mapping_menu,
-                Container::Horizontal({btn_add_map, btn_edit_map, btn_del_map}),
-            }),
-        }),
-        Container::Horizontal({btn_save, btn_pause, btn_monitor, btn_quit}),
-    });
-
-    auto make_singleline_input = [](std::string* content, const char* placeholder, int* cursor_pos) {
-        InputOption opt = InputOption::Default();
-        opt.multiline = false;
-        opt.cursor_position = cursor_pos;
-        return Input(content, placeholder, std::move(opt));
-    };
-
-    // Edit Mapping Modal controls
-    std::vector<std::string> mode_entries{"Hold", "Tap"};
+    // --- Edit / Add Mapping Modal controls ---
+    std::vector<std::string> mode_entries{"Hold (keep key held)", "Tap (instant press+release)"};
     auto input_from = make_singleline_input(
         &st.form_from, "e.g. BTN_SIDE or KEY_LEFTALT + KEY_H", &st.form_from_cursor);
     auto input_to = make_singleline_input(
         &st.form_to, "e.g. KEY_LEFTCTRL + KEY_C", &st.form_to_cursor);
     auto input_desc = make_singleline_input(
-        &st.form_desc, "Optional description", &st.form_desc_cursor);
-    auto mode_toggle = Radiobox(&mode_entries, &st.form_mode);
+        &st.form_desc, "Optional description (e.g. Browser Back)", &st.form_desc_cursor);
+    auto mode_toggle = Toggle(&mode_entries, &st.form_mode);
 
     auto start_capture = [&](bool for_to) {
         if (!st.daemon_connected) {
-            st.form_error = "Daemon offline: type key names manually (e.g. BTN_SIDE)";
+            st.form_error = "Daemon offline: type key names manually (e.g. BTN_SIDE, CTRL + C)";
             return;
         }
         st.form_error.clear();
         const uint64_t gen = st.capture.begin(for_to);
-        st.capture_hint = "Press key or mouse button now (release to apply, Esc to cancel)...";
+        st.capture_hint =
+            "Press key or mouse button now (release to apply, Esc to cancel)...";
 
         auto res = stream.start_capture(
             opts.socket_path,
@@ -519,150 +535,700 @@ int run_tui(const TuiOptions& opts) {
         }
     };
 
-    auto btn_rec_from = Button("Record From", [&] { start_capture(false); });
-    auto btn_rec_to = Button("Record To", [&] { start_capture(true); });
-    auto btn_modal_ok = Button("Save Rule", [&] {
-        DeviceProfile* dev = current_device(st);
-        if (dev == nullptr) {
+    auto btn_rec_from = Button("Record [F2]", [&] { start_capture(false); },
+                               make_button_option(BtnTone::Secondary));
+    auto btn_rec_to = Button("Record [F3]", [&] { start_capture(true); },
+                             make_button_option(BtnTone::Secondary));
+
+    auto btn_map_save = Button(
+        "Save Rule",
+        [&] {
+            const DeviceProfile* dev = st.model.current_device();
+            if (dev == nullptr) {
+                stop_capture();
+                set_modal(ModalKind::None);
+                return;
+            }
+            std::optional<size_t> edit_idx =
+                st.editing_existing ? std::optional<size_t>(st.edit_mapping_index) : std::nullopt;
+            auto val = validate_mapping_draft(st.form_from, st.form_to, dev, edit_idx);
+            if (!val.from.valid) {
+                st.form_error = std::format("Trigger ('From'): {}", val.from.message);
+                return;
+            }
+            if (!val.to.valid) {
+                st.form_error = std::format("Action ('To'): {}", val.to.message);
+                return;
+            }
+            if (val.duplicate_trigger) {
+                st.form_error = val.duplicate_error;
+                return;
+            }
+
+            MappingRule rule;
+            rule.from = std::move(val.from.codes);
+            rule.to = std::move(val.to.codes);
+            rule.mode = (st.form_mode == 1) ? TriggerMode::Tap : TriggerMode::Hold;
+            rule.description = st.form_desc;
+
+            const size_t dev_idx = static_cast<size_t>(st.model.selected_device());
+            auto res = st.editing_existing
+                           ? st.model.update_mapping(dev_idx, st.edit_mapping_index, std::move(rule))
+                           : st.model.add_mapping(dev_idx, std::move(rule));
+            if (!res) {
+                st.form_error = res.error();
+                return;
+            }
+
             stop_capture();
             set_modal(ModalKind::None);
-            return;
-        }
+            sync_labels();
+            set_status(st, StatusTone::Success, *res);
+        },
+        make_button_option(BtnTone::Primary));
 
-        auto parsed_from = parse_key_combo_string(st.form_from);
-        if (!parsed_from) {
-            st.form_error = std::format("Invalid 'From': {}", parsed_from.error());
-            return;
-        }
-        auto parsed_to = parse_key_combo_string(st.form_to);
-        if (!parsed_to) {
-            st.form_error = std::format("Invalid 'To': {}", parsed_to.error());
-            return;
-        }
-        if (parsed_from->size() > 6 || parsed_to->size() > 8) {
-            st.form_error = "Too many keys in combination";
-            return;
-        }
+    auto btn_open_presets = Button(
+        "Presets...",
+        [&] {
+            stop_capture();
+            st.selected_preset = 0;
+            set_modal(ModalKind::Presets);
+        },
+        make_button_option(BtnTone::Secondary));
 
-        MappingRule rule;
-        rule.from = std::move(*parsed_from);
-        rule.to = std::move(*parsed_to);
-        rule.mode = (st.form_mode == 1) ? TriggerMode::Tap : TriggerMode::Hold;
-        rule.description = st.form_desc;
+    auto btn_map_cancel = Button(
+        "Cancel [Esc]",
+        [&] {
+            stop_capture();
+            set_modal(ModalKind::None);
+        },
+        make_button_option(BtnTone::Secondary));
 
-        auto backup = dev->mappings;
-        if (st.editing_existing && st.edit_mapping_index < dev->mappings.size()) {
-            dev->mappings[st.edit_mapping_index] = std::move(rule);
-        } else {
-            dev->mappings.push_back(std::move(rule));
-        }
-        if (auto valid = validate_config(st.config); !valid) {
-            dev->mappings = std::move(backup);
-            st.form_error = valid.error();
-            return;
-        }
-
-        stop_capture();
-        st.dirty = true;
-        set_modal(ModalKind::None);
-        rebuild_device_labels(st);
-        rebuild_mapping_labels(st);
-        st.status_banner = "Rule updated (press 's' to save & apply)";
-    });
-    auto btn_modal_cancel = Button("Cancel", [&] {
-        stop_capture();
-        set_modal(ModalKind::None);
-    });
-
-    auto edit_modal_container = Container::Vertical({
+    auto edit_mapping_container = Container::Vertical({
         Container::Horizontal({input_from, btn_rec_from}),
         Container::Horizontal({input_to, btn_rec_to}),
         mode_toggle,
         input_desc,
-        Container::Horizontal({btn_modal_ok, btn_modal_cancel}),
+        Container::Horizontal({btn_map_save, btn_open_presets, btn_map_cancel}),
     });
 
-    // Add Device Modal controls
+    // --- Presets Modal controls ---
+    auto preset_menu = Menu(&st.preset_labels, &st.selected_preset);
+    auto apply_selected_preset = [&] {
+        auto presets = common_mapping_presets();
+        if (st.selected_preset < 0 ||
+            static_cast<size_t>(st.selected_preset) >= presets.size()) {
+            return;
+        }
+        const auto& p = presets[static_cast<size_t>(st.selected_preset)];
+        st.form_from = std::string(p.from);
+        st.form_to = std::string(p.to);
+        st.form_desc = std::string(p.description);
+        st.form_from_cursor = static_cast<int>(st.form_from.size());
+        st.form_to_cursor = static_cast<int>(st.form_to.size());
+        st.form_desc_cursor = static_cast<int>(st.form_desc.size());
+        st.form_mode = (p.mode == TriggerMode::Tap) ? 1 : 0;
+        st.form_error.clear();
+        set_modal(ModalKind::EditMapping);
+        input_from->TakeFocus();
+    };
+    auto btn_preset_apply = Button("Apply Preset", apply_selected_preset,
+                                   make_button_option(BtnTone::Primary));
+    auto btn_preset_back = Button("Back [Esc]",
+                                  [&] {
+                                      set_modal(ModalKind::EditMapping);
+                                      input_from->TakeFocus();
+                                  },
+                                  make_button_option(BtnTone::Secondary));
+    auto presets_container = Container::Vertical({
+        preset_menu,
+        Container::Horizontal({btn_preset_apply, btn_preset_back}),
+    });
+
+    // --- Add Device Modal controls ---
     auto detected_menu = Menu(&st.detected_labels, &st.selected_detected);
-    auto input_custom_dev = make_singleline_input(
-        &st.custom_device_name, "Custom device name substring", &st.custom_dev_cursor);
-    auto btn_add_detected = Button("Add Selected", [&] {
-        if (st.detected_devices.empty() || st.selected_detected < 0 ||
-            st.selected_detected >= static_cast<int>(st.detected_devices.size())) {
-            return;
-        }
-        const auto& picked = st.detected_devices[static_cast<size_t>(st.selected_detected)];
-        DeviceProfile prof;
-        prof.name = picked.name;
-        prof.vendor_id = picked.vendor_id;
-        prof.product_id = picked.product_id;
-        prof.enabled = true;
-        st.config.devices.push_back(std::move(prof));
-        st.selected_device = static_cast<int>(st.config.devices.size()) - 1;
-        st.dirty = true;
-        set_modal(ModalKind::None);
-        rebuild_device_labels(st);
-        rebuild_mapping_labels(st);
-        st.status_banner = "Added detected device profile";
-    });
-    auto btn_add_custom = Button("Add Custom Name", [&] {
-        if (st.custom_device_name.empty()) {
-            return;
-        }
-        DeviceProfile prof;
-        prof.name = st.custom_device_name;
-        prof.enabled = true;
-        st.config.devices.push_back(std::move(prof));
-        st.selected_device = static_cast<int>(st.config.devices.size()) - 1;
-        st.dirty = true;
-        set_modal(ModalKind::None);
-        rebuild_device_labels(st);
-        rebuild_mapping_labels(st);
-        st.status_banner = "Added custom device profile";
-    });
-    auto btn_dev_cancel = Button("Cancel", [&] { set_modal(ModalKind::None); });
+    auto input_add_dev_name = make_singleline_input(
+        &st.dev_form_name, "Name substring (e.g. Logitech MX Master)", &st.dev_name_cursor);
+    auto input_add_dev_vid = make_singleline_input(
+        &st.dev_form_vid, "Optional hex/dec (e.g. 0x046d)", &st.dev_vid_cursor);
+    auto input_add_dev_pid = make_singleline_input(
+        &st.dev_form_pid, "Optional hex/dec (e.g. 0xb034)", &st.dev_pid_cursor);
 
-    auto add_dev_modal_container = Container::Vertical({
+    auto btn_add_detected = Button(
+        "Add Selected Hardware",
+        [&] {
+            if (st.detected_devices.empty() || st.selected_detected < 0 ||
+                st.selected_detected >= static_cast<int>(st.detected_devices.size())) {
+                st.dev_form_error = "No detected hardware selected";
+                return;
+            }
+            const auto& picked = st.detected_devices[static_cast<size_t>(st.selected_detected)];
+            DeviceProfile prof;
+            prof.name = picked.name;
+            prof.vendor_id = picked.vendor_id;
+            prof.product_id = picked.product_id;
+            prof.enabled = true;
+            auto res = st.model.add_device(std::move(prof));
+            if (!res) {
+                st.dev_form_error = res.error();
+                return;
+            }
+            set_modal(ModalKind::None);
+            sync_labels();
+            set_status(st, StatusTone::Success, *res);
+        },
+        make_button_option(BtnTone::Primary));
+
+    auto btn_add_custom = Button(
+        "Add Custom Profile",
+        [&] {
+            auto val = validate_device_draft(st.dev_form_name, st.dev_form_vid, st.dev_form_pid);
+            if (!val.valid) {
+                st.dev_form_error = val.error;
+                return;
+            }
+            DeviceProfile prof;
+            prof.name = st.dev_form_name;
+            prof.vendor_id = val.vendor_id;
+            prof.product_id = val.product_id;
+            prof.enabled = true;
+            auto res = st.model.add_device(std::move(prof));
+            if (!res) {
+                st.dev_form_error = res.error();
+                return;
+            }
+            set_modal(ModalKind::None);
+            sync_labels();
+            set_status(st, StatusTone::Success, *res);
+        },
+        make_button_option(BtnTone::Primary));
+
+    auto btn_add_dev_cancel = Button("Cancel [Esc]", [&] { set_modal(ModalKind::None); },
+                                     make_button_option(BtnTone::Secondary));
+
+    auto add_device_container = Container::Vertical({
         detected_menu,
         btn_add_detected,
-        input_custom_dev,
-        Container::Horizontal({btn_add_custom, btn_dev_cancel}),
+        input_add_dev_name,
+        input_add_dev_vid,
+        input_add_dev_pid,
+        Container::Horizontal({btn_add_custom, btn_add_dev_cancel}),
     });
 
-    // Monitor Modal controls
-    auto btn_close_monitor = Button("Close [Esc]", [&] {
-        stop_monitor();
-        set_modal(ModalKind::None);
+    // --- Edit Device Modal controls ---
+    auto chk_dev_enabled = Checkbox("Enable remapping for this device profile", &st.dev_form_enabled);
+    auto input_edit_dev_name = make_singleline_input(
+        &st.dev_form_name, "Device name substring", &st.dev_name_cursor);
+    auto input_edit_dev_vid = make_singleline_input(
+        &st.dev_form_vid, "Optional hex/dec (blank = any)", &st.dev_vid_cursor);
+    auto input_edit_dev_pid = make_singleline_input(
+        &st.dev_form_pid, "Optional hex/dec (blank = any)", &st.dev_pid_cursor);
+
+    auto btn_edit_dev_save = Button(
+        "Save Device",
+        [&] {
+            const DeviceProfile* cur = st.model.current_device();
+            if (cur == nullptr || st.edit_device_index >= st.model.config().devices.size()) {
+                set_modal(ModalKind::None);
+                return;
+            }
+            auto val = validate_device_draft(st.dev_form_name, st.dev_form_vid, st.dev_form_pid);
+            if (!val.valid) {
+                st.dev_form_error = val.error;
+                return;
+            }
+            DeviceProfile updated = st.model.config().devices[st.edit_device_index];
+            updated.name = st.dev_form_name;
+            updated.vendor_id = val.vendor_id;
+            updated.product_id = val.product_id;
+            updated.enabled = st.dev_form_enabled;
+
+            auto res = st.model.update_device(st.edit_device_index, std::move(updated));
+            if (!res) {
+                st.dev_form_error = res.error();
+                return;
+            }
+            set_modal(ModalKind::None);
+            sync_labels();
+            set_status(st, StatusTone::Success, *res);
+        },
+        make_button_option(BtnTone::Primary));
+    auto btn_edit_dev_cancel = Button("Cancel [Esc]", [&] { set_modal(ModalKind::None); },
+                                      make_button_option(BtnTone::Secondary));
+
+    auto edit_device_container = Container::Vertical({
+        chk_dev_enabled,
+        input_edit_dev_name,
+        input_edit_dev_vid,
+        input_edit_dev_pid,
+        Container::Horizontal({btn_edit_dev_save, btn_edit_dev_cancel}),
     });
-    auto monitor_modal_container = Container::Vertical({btn_close_monitor});
+
+    // --- Shared Save & Apply helper ---
+    auto perform_save_and_reload = [&]() -> bool {
+        if (auto saved = save_config_atomic(st.config_path, st.model.config()); !saved) {
+            st.save_modal_error = std::format("Save failed: {}", saved.error());
+            set_status(st, StatusTone::Error, st.save_modal_error);
+            return false;
+        }
+        st.model.mark_saved();
+        if (st.daemon_connected) {
+            if (auto rel = client.reload(st.config_path); !rel) {
+                st.save_modal_error =
+                    std::format("File saved, but daemon reload failed: {}", rel.error());
+                set_status(st, StatusTone::Warning, st.save_modal_error);
+                sync_labels();
+                return false;
+            }
+            refresh_daemon_state(st, client);
+            sync_labels();
+            set_status(st, StatusTone::Success, "Saved config and reloaded daemon");
+        } else {
+            sync_labels();
+            set_status(st, StatusTone::Success,
+                       std::format("Saved '{}' (daemon offline)", st.config_path));
+        }
+        st.save_modal_error.clear();
+        return true;
+    };
+
+    // --- Confirm Modal controls (Cancel ALWAYS index 0 & default focused) ---
+    auto btn_confirm_cancel = Button("Cancel [Esc]", [&] { set_modal(ModalKind::None); },
+                                     make_button_option(BtnTone::Secondary));
+
+    ButtonOption confirm_ok_opt = ButtonOption::Simple();
+    confirm_ok_opt.transform = [&](const EntryState& s) {
+        Element inner = text(" " + st.confirm_ok_label + " ");
+        if (s.focused) {
+            Color bg = (st.confirm_ok_tone == BtnTone::Danger) ? Color::Red : Color::Green;
+            return inner | bold | color(Color::Black) | bgcolor(bg);
+        }
+        Color fg = (st.confirm_ok_tone == BtnTone::Danger) ? Color::Red : Color::Green;
+        return hbox({text("[") | color(fg), inner | color(fg) | bold, text("]") | color(fg)});
+    };
+    auto btn_confirm_ok = Button(
+        "Confirm",
+        [&] {
+            switch (st.confirm_action) {
+                case ConfirmAction::DeleteMapping: {
+                    size_t dev_idx = static_cast<size_t>(st.model.selected_device());
+                    size_t map_idx = static_cast<size_t>(st.model.selected_mapping());
+                    auto res = st.model.delete_mapping(dev_idx, map_idx);
+                    set_modal(ModalKind::None);
+                    sync_labels();
+                    if (res) {
+                        set_status(st, StatusTone::Warning, *res);
+                    } else {
+                        set_status(st, StatusTone::Error, res.error());
+                    }
+                    break;
+                }
+                case ConfirmAction::DeleteDevice: {
+                    size_t dev_idx = static_cast<size_t>(st.model.selected_device());
+                    auto res = st.model.delete_device(dev_idx);
+                    set_modal(ModalKind::None);
+                    sync_labels();
+                    if (res) {
+                        set_status(st, StatusTone::Warning, *res);
+                    } else {
+                        set_status(st, StatusTone::Error, res.error());
+                    }
+                    break;
+                }
+                case ConfirmAction::TogglePause: {
+                    set_modal(ModalKind::None);
+                    if (!st.daemon_connected) {
+                        set_status(st, StatusTone::Error, "Daemon offline");
+                        break;
+                    }
+                    bool next_paused = !st.daemon_status.paused;
+                    if (auto res = client.set_paused(next_paused); !res) {
+                        set_status(st, StatusTone::Error,
+                                   std::format("Pause toggle failed: {}", res.error()));
+                        break;
+                    }
+                    refresh_daemon_state(st, client);
+                    sync_labels();
+                    set_status(st, next_paused ? StatusTone::Warning : StatusTone::Success,
+                               next_paused ? "Remapping PAUSED (pass-through active)"
+                                           : "Remapping RESUMED");
+                    break;
+                }
+                case ConfirmAction::RevertChanges: {
+                    auto res = st.model.revert_to_saved();
+                    set_modal(ModalKind::None);
+                    sync_labels();
+                    if (res) {
+                        set_status(st, StatusTone::Warning, *res);
+                    } else {
+                        set_status(st, StatusTone::Error, res.error());
+                    }
+                    break;
+                }
+            }
+        },
+        std::move(confirm_ok_opt));
+
+    auto confirm_container =
+        Container::Horizontal({btn_confirm_cancel, btn_confirm_ok}, &st.confirm_btn_idx);
+
+    auto open_confirm = [&](ConfirmAction action) {
+        st.confirm_action = action;
+        st.confirm_lines.clear();
+        switch (action) {
+            case ConfirmAction::DeleteMapping: {
+                const DeviceProfile* dev = st.model.current_device();
+                const MappingRule* rule = st.model.current_mapping();
+                if (dev == nullptr || rule == nullptr) {
+                    set_status(st, StatusTone::Info, "No mapping selected");
+                    return;
+                }
+                st.confirm_title = " Confirm Delete Mapping ";
+                st.confirm_ok_label = "Delete Rule";
+                st.confirm_ok_tone = BtnTone::Danger;
+                st.confirm_lines.push_back(
+                    std::format("Device:  {}", device_display_name(*dev)));
+                st.confirm_lines.push_back(
+                    std::format("Rule:    {} -> {} [{}]",
+                                format_key_combo(rule->from),
+                                format_key_combo(rule->to),
+                                trigger_mode_to_string(rule->mode)));
+                if (!rule->description.empty()) {
+                    st.confirm_lines.push_back(std::format("Desc:    {}", rule->description));
+                }
+                st.confirm_lines.push_back("You can restore this afterward with Undo ('u').");
+                break;
+            }
+            case ConfirmAction::DeleteDevice: {
+                const DeviceProfile* dev = st.model.current_device();
+                if (dev == nullptr) {
+                    set_status(st, StatusTone::Info, "No device selected");
+                    return;
+                }
+                st.confirm_title = " Confirm Delete Device Profile ";
+                st.confirm_ok_label = "Delete Profile";
+                st.confirm_ok_tone = BtnTone::Danger;
+                st.confirm_lines.push_back(
+                    std::format("Profile: {} ({})",
+                                device_display_name(*dev), format_device_id_pair(*dev)));
+                st.confirm_lines.push_back(
+                    std::format("Rules:   {} mapping rule{} will be removed",
+                                dev->mappings.size(), dev->mappings.size() == 1 ? "" : "s"));
+                st.confirm_lines.push_back("You can restore this afterward with Undo ('u').");
+                break;
+            }
+            case ConfirmAction::TogglePause: {
+                if (!st.daemon_connected) {
+                    set_status(st, StatusTone::Warning, "Cannot pause/resume: daemon is offline");
+                    return;
+                }
+                const bool will_pause = !st.daemon_status.paused;
+                st.confirm_title = will_pause ? " Confirm Pause Remapping " : " Confirm Resume Remapping ";
+                st.confirm_ok_label = will_pause ? "Pause Daemon" : "Resume Daemon";
+                st.confirm_ok_tone = will_pause ? BtnTone::Danger : BtnTone::Primary;
+                st.confirm_lines.push_back(
+                    will_pause
+                        ? "All grabbed devices will temporarily pass through raw events."
+                        : "Configured remapping rules will become active immediately.");
+                break;
+            }
+            case ConfirmAction::RevertChanges: {
+                if (!st.model.is_dirty()) {
+                    set_status(st, StatusTone::Info, "No unsaved changes to revert");
+                    return;
+                }
+                auto diff = st.model.compute_diff();
+                st.confirm_title = " Confirm Revert Unsaved Changes ";
+                st.confirm_ok_label = "Revert All";
+                st.confirm_ok_tone = BtnTone::Danger;
+                st.confirm_lines.push_back(
+                    std::format("Discard {} unsaved change{} (+{} ~{} -{}) and restore disk state?",
+                                diff.total(), diff.total() == 1 ? "" : "s",
+                                diff.added, diff.modified, diff.removed));
+                st.confirm_lines.push_back("You can still undo the revert with 'u'.");
+                break;
+            }
+        }
+        st.confirm_btn_idx = 0;  // Always default to Cancel!
+        set_modal(ModalKind::Confirm);
+        btn_confirm_cancel->TakeFocus();
+    };
+
+    // --- Save Preview Modal controls ---
+    auto btn_save_confirm = Button(
+        "Save & Apply",
+        [&] {
+            if (perform_save_and_reload()) {
+                set_modal(ModalKind::None);
+            }
+        },
+        make_button_option(BtnTone::Primary));
+    auto btn_save_revert = Button(
+        "Revert All...",
+        [&] { open_confirm(ConfirmAction::RevertChanges); },
+        make_button_option(BtnTone::Danger));
+    auto btn_save_cancel = Button("Cancel [Esc]", [&] { set_modal(ModalKind::None); },
+                                  make_button_option(BtnTone::Secondary));
+    auto save_preview_container =
+        Container::Horizontal({btn_save_confirm, btn_save_revert, btn_save_cancel}, &st.save_btn_idx);
+
+    // --- Unsaved Quit Modal controls (Cancel ALWAYS index 0 & default focused) ---
+    auto btn_quit_cancel = Button("Cancel [Esc]", [&] { set_modal(ModalKind::None); },
+                                  make_button_option(BtnTone::Secondary));
+    auto btn_quit_save = Button(
+        "Save & Quit",
+        [&] {
+            if (perform_save_and_reload()) {
+                request_exit();
+            }
+        },
+        make_button_option(BtnTone::Primary));
+    auto btn_quit_discard = Button("Discard & Quit", [&] { request_exit(); },
+                                   make_button_option(BtnTone::Danger));
+    auto unsaved_quit_container = Container::Horizontal(
+        {btn_quit_cancel, btn_quit_save, btn_quit_discard}, &st.unsaved_btn_idx);
+
+    // --- Global Settings Modal controls ---
+    auto input_grab_timeout = make_singleline_input(
+        &st.settings_timeout_str, "0..10000 ms (default 500)", &st.settings_timeout_cursor);
+    auto chk_wayland_only =
+        Checkbox("Enforce Wayland session check on TUI startup (wayland_only)",
+                 &st.settings_wayland_only);
+    auto btn_settings_save = Button(
+        "Apply Settings",
+        [&] {
+            auto parsed = validate_settings_draft(st.settings_timeout_str);
+            if (!parsed) {
+                st.settings_error = parsed.error();
+                return;
+            }
+            auto res = st.model.update_settings(*parsed, st.settings_wayland_only);
+            if (!res) {
+                st.settings_error = res.error();
+                return;
+            }
+            set_modal(ModalKind::None);
+            set_status(st, StatusTone::Success, *res);
+        },
+        make_button_option(BtnTone::Primary));
+    auto btn_settings_revert = Button(
+        "Revert Unsaved...",
+        [&] { open_confirm(ConfirmAction::RevertChanges); },
+        make_button_option(BtnTone::Danger));
+    auto btn_settings_cancel = Button("Cancel [Esc]", [&] { set_modal(ModalKind::None); },
+                                      make_button_option(BtnTone::Secondary));
+    auto settings_container = Container::Vertical({
+        input_grab_timeout,
+        chk_wayland_only,
+        Container::Horizontal({btn_settings_save, btn_settings_revert, btn_settings_cancel}),
+    });
+
+    // --- Monitor Modal controls ---
+    auto btn_mon_freeze = Button(
+        "Pause Display",
+        [&] { st.monitor_frozen = !st.monitor_frozen; },
+        make_button_option(BtnTone::Secondary));
+    auto btn_mon_clear = Button(
+        "Clear",
+        [&] { st.monitor_lines.clear(); },
+        make_button_option(BtnTone::Secondary));
+    auto btn_mon_close = Button(
+        "Close [Esc]",
+        [&] {
+            stop_monitor();
+            set_modal(ModalKind::None);
+        },
+        make_button_option(BtnTone::Primary));
+    auto monitor_container =
+        Container::Horizontal({btn_mon_freeze, btn_mon_clear, btn_mon_close});
+
+    // --- Help Modal controls ---
+    auto btn_help_close = Button("Close [Esc]", [&] { set_modal(ModalKind::None); },
+                                 make_button_option(BtnTone::Primary));
+    auto help_container = Container::Vertical({btn_help_close});
+
+    // --- Modal Open Helpers ---
+    auto open_add_mapping = [&] {
+        if (st.model.current_device() == nullptr) {
+            set_status(st, StatusTone::Warning, "Add or select a device profile first");
+            return;
+        }
+        stop_capture();
+        st.editing_existing = false;
+        st.form_from.clear();
+        st.form_to.clear();
+        st.form_desc.clear();
+        st.form_from_cursor = 0;
+        st.form_to_cursor = 0;
+        st.form_desc_cursor = 0;
+        st.form_mode = 0;
+        st.form_error.clear();
+        set_modal(ModalKind::EditMapping);
+        input_from->TakeFocus();
+    };
+
+    auto open_edit_mapping = [&] {
+        const DeviceProfile* dev = st.model.current_device();
+        const MappingRule* rule = st.model.current_mapping();
+        if (dev == nullptr || rule == nullptr) {
+            set_status(st, StatusTone::Info, "No mapping selected to edit");
+            return;
+        }
+        stop_capture();
+        st.editing_existing = true;
+        st.edit_mapping_index = static_cast<size_t>(st.model.selected_mapping());
+        st.form_from = format_key_combo(rule->from);
+        st.form_to = format_key_combo(rule->to);
+        st.form_desc = rule->description;
+        st.form_from_cursor = static_cast<int>(st.form_from.size());
+        st.form_to_cursor = static_cast<int>(st.form_to.size());
+        st.form_desc_cursor = static_cast<int>(st.form_desc.size());
+        st.form_mode = (rule->mode == TriggerMode::Tap) ? 1 : 0;
+        st.form_error.clear();
+        set_modal(ModalKind::EditMapping);
+        input_from->TakeFocus();
+    };
+
+    auto open_add_device = [&] {
+        refresh_daemon_state(st, client);
+        st.dev_form_name.clear();
+        st.dev_form_vid.clear();
+        st.dev_form_pid.clear();
+        st.dev_name_cursor = 0;
+        st.dev_vid_cursor = 0;
+        st.dev_pid_cursor = 0;
+        st.dev_form_error.clear();
+        st.selected_detected = 0;
+        set_modal(ModalKind::AddDevice);
+        if (!st.detected_labels.empty()) {
+            detected_menu->TakeFocus();
+        } else {
+            input_add_dev_name->TakeFocus();
+        }
+    };
+
+    auto open_edit_device = [&] {
+        const DeviceProfile* dev = st.model.current_device();
+        if (dev == nullptr) {
+            set_status(st, StatusTone::Info, "No device profile selected");
+            return;
+        }
+        st.edit_device_index = static_cast<size_t>(st.model.selected_device());
+        st.dev_form_enabled = dev->enabled;
+        st.dev_form_name = dev->name;
+        st.dev_form_vid = dev->vendor_id ? std::format("0x{:04x}", *dev->vendor_id) : "";
+        st.dev_form_pid = dev->product_id ? std::format("0x{:04x}", *dev->product_id) : "";
+        st.dev_name_cursor = static_cast<int>(st.dev_form_name.size());
+        st.dev_vid_cursor = static_cast<int>(st.dev_form_vid.size());
+        st.dev_pid_cursor = static_cast<int>(st.dev_form_pid.size());
+        st.dev_form_error.clear();
+        set_modal(ModalKind::EditDevice);
+        chk_dev_enabled->TakeFocus();
+    };
+
+    auto open_save_preview = [&] {
+        st.save_modal_error.clear();
+        st.save_btn_idx = 0;
+        set_modal(ModalKind::SavePreview);
+        btn_save_confirm->TakeFocus();
+    };
+
+    auto open_unsaved_quit = [&] {
+        st.save_modal_error.clear();
+        st.unsaved_btn_idx = 0;  // Always default to Cancel!
+        set_modal(ModalKind::UnsavedQuit);
+        btn_quit_cancel->TakeFocus();
+    };
+
+    auto open_settings = [&] {
+        st.settings_timeout_str = std::format("{}", st.model.config().grab_timeout_ms);
+        st.settings_timeout_cursor = static_cast<int>(st.settings_timeout_str.size());
+        st.settings_wayland_only = st.model.config().wayland_only;
+        st.settings_error.clear();
+        set_modal(ModalKind::Settings);
+        input_grab_timeout->TakeFocus();
+    };
+
+    auto open_monitor = [&] {
+        if (!st.daemon_connected) {
+            set_status(st, StatusTone::Warning, "Cannot monitor: daemon is offline");
+            return;
+        }
+        stop_capture();
+        const uint64_t gen = ++st.monitor_gen;
+        st.monitor_frozen = false;
+        st.monitor_lines.clear();
+
+        auto res = stream.start_monitor(
+            opts.socket_path,
+            [&st, &screen, &ui_closing, gen](const ipc::MonitorEvent& ev) {
+                if (ui_closing.load(std::memory_order_acquire)) {
+                    return;
+                }
+                screen.Post([&st, &screen, &ui_closing, gen, ev]() {
+                    if (ui_closing.load(std::memory_order_acquire) ||
+                        gen != st.monitor_gen || st.modal != ModalKind::Monitor) {
+                        return;
+                    }
+                    if (!st.monitor_frozen) {
+                        st.monitor_lines.push_back(
+                            std::format("[{}] {} -> {}",
+                                        ev.device_name, ev.input_desc, ev.output_desc));
+                        while (st.monitor_lines.size() > 200) {
+                            st.monitor_lines.pop_front();
+                        }
+                        screen.PostEvent(Event::Custom);
+                    }
+                });
+            },
+            [&st, &screen, &ui_closing, gen](const std::string& err) {
+                if (ui_closing.load(std::memory_order_acquire)) {
+                    return;
+                }
+                screen.Post([&st, &screen, &ui_closing, gen, err]() {
+                    if (ui_closing.load(std::memory_order_acquire) ||
+                        gen != st.monitor_gen || st.modal != ModalKind::Monitor) {
+                        return;
+                    }
+                    st.monitor_lines.push_back(std::format("! {}", err));
+                    screen.PostEvent(Event::Custom);
+                });
+            });
+        if (!res) {
+            set_status(st, StatusTone::Error, res.error());
+            return;
+        }
+        set_modal(ModalKind::Monitor);
+        btn_mon_close->TakeFocus();
+    };
 
     auto root_container = Container::Tab(
-        {main_container, edit_modal_container, add_dev_modal_container, monitor_modal_container},
+        {
+            main_container,          // 0: None
+            edit_mapping_container,  // 1: EditMapping
+            presets_container,       // 2: Presets
+            add_device_container,    // 3: AddDevice
+            edit_device_container,   // 4: EditDevice
+            confirm_container,       // 5: Confirm
+            save_preview_container,  // 6: SavePreview
+            unsaved_quit_container,  // 7: UnsavedQuit
+            settings_container,      // 8: Settings
+            monitor_container,       // 9: Monitor
+            help_container,          // 10: Help
+        },
         &active_modal_idx);
 
-    int last_selected_dev = st.selected_device;
+    int last_selected_dev = st.model.selected_device();
 
     auto renderer = Renderer(root_container, [&] {
-        if (st.selected_device != last_selected_dev) {
-            last_selected_dev = st.selected_device;
+        if (st.model.selected_device() != last_selected_dev) {
+            last_selected_dev = st.model.selected_device();
             rebuild_mapping_labels(st);
         }
 
-        switch (st.modal) {
-            case ModalKind::None:
-                active_modal_idx = 0;
-                break;
-            case ModalKind::EditMapping:
-                active_modal_idx = 1;
-                break;
-            case ModalKind::AddDevice:
-                active_modal_idx = 2;
-                break;
-            case ModalKind::Monitor:
-                active_modal_idx = 3;
-                break;
-        }
+        active_modal_idx = modal_to_tab_index(st.modal);
 
+        // --- Header ---
         Element daemon_badge;
         if (!st.daemon_connected) {
             daemon_badge = text(" ○ Daemon Offline ") | color(Color::Red) | bold;
@@ -674,89 +1240,472 @@ int run_tui(const TuiOptions& opts) {
                            color(Color::Green) | bold;
         }
 
+        const auto diff_summary = st.model.is_dirty() ? st.model.compute_diff() : ConfigDiff{};
+        Element dirty_badge =
+            st.model.is_dirty()
+                ? text(std::format(" [● {} unsaved] ", diff_summary.total())) |
+                      color(Color::Yellow) | bold
+                : text(" [✓ Saved] ") | color(Color::Green);
+
         auto header = hbox({
             text(" ubuntu-mouse-remap ") | bold | color(Color::Cyan),
-            text("│"),
+            text("│") | dim,
             daemon_badge,
             filler(),
-            text(std::format("{}{} ", st.config_path, st.dirty ? "*" : "")) | dim,
+            text(st.config_path) | dim,
+            dirty_badge,
         });
 
-        auto left_panel = vbox({
-            text(" Device Profiles ") | bold | center,
-            separator(),
-            (st.device_labels.empty()
-                 ? text(" (no devices configured)") | dim | flex
-                 : device_menu->Render() | vscroll_indicator | frame | flex),
-            separator(),
-            hbox({btn_add_dev->Render(), btn_toggle_dev->Render(), btn_del_dev->Render()}),
-        }) | border | size(WIDTH, EQUAL, 38);
+        // --- Left Pane: [1] Devices ---
+        const bool dev_focused = (st.active_pane == ActivePane::Devices);
+        std::string dev_title =
+            std::format(" [1] Devices ({}) ", st.model.config().devices.size());
+        Element dev_title_el = dev_focused ? (text(dev_title) | bold | color(Color::Cyan))
+                                           : (text(dev_title) | dim);
 
-        std::string right_title = " Mappings ";
-        if (const DeviceProfile* dev = current_device(st); dev != nullptr) {
-            right_title = std::format(" Mappings: {} ", dev->name);
+        Element dev_body =
+            st.device_labels.empty()
+                ? vbox({
+                      filler(),
+                      text("No device profiles") | dim | center,
+                      text("Press 'a' to add one") | dim | center,
+                      filler(),
+                  }) | flex
+                : (device_menu->Render() | vscroll_indicator | frame | flex);
+
+        auto left_panel = vbox({
+                              dev_title_el,
+                              separator(),
+                              dev_body | reflect(st.devices_box),
+                          }) |
+                          borderStyled(ROUNDED, dev_focused ? Color::Cyan : Color::GrayDark) |
+                          size(WIDTH, EQUAL, 36);
+
+        // --- Right Pane: [2] Mappings + Details Inspector ---
+        const bool map_focused = (st.active_pane == ActivePane::Mappings);
+        const DeviceProfile* sel_dev = st.model.current_device();
+        std::string map_title =
+            sel_dev != nullptr
+                ? std::format(" [2] Mappings: {} ({}) ",
+                              device_display_name(*sel_dev), sel_dev->mappings.size())
+                : " [2] Mappings ";
+        Element map_title_el = map_focused ? (text(map_title) | bold | color(Color::Cyan))
+                                           : (text(map_title) | dim);
+
+        Element map_list_el;
+        if (sel_dev == nullptr) {
+            map_list_el = vbox({
+                              filler(),
+                              text("Select or add a device profile on the left") | dim | center,
+                              filler(),
+                          }) |
+                          flex;
+        } else if (st.mapping_labels.empty()) {
+            map_list_el = vbox({
+                              filler(),
+                              text("No mapping rules for this device") | dim | center,
+                              text("Press 'a' to add a rule (or use Presets)") | dim | center,
+                              filler(),
+                          }) |
+                          flex;
+        } else {
+            map_list_el = vbox({
+                              text("  Trigger                -> Action                   Mode   Description") |
+                                  dim,
+                              separator(),
+                              mapping_menu->Render() | vscroll_indicator | frame | flex,
+                          }) |
+                          flex;
         }
 
-        auto right_panel = vbox({
-            text(right_title) | bold | center,
-            separator(),
-            (st.mapping_labels.empty()
-                 ? text(" (no mappings — press 'a' to add)") | dim | flex
-                 : mapping_menu->Render() | vscroll_indicator | frame | flex),
-            separator(),
-            hbox({btn_add_map->Render(), btn_edit_map->Render(), btn_del_map->Render()}),
-        }) | border | flex;
+        // Context-sensitive Details Inspector
+        Elements inspector_lines;
+        if (st.active_pane == ActivePane::Devices) {
+            inspector_lines.push_back(text(" Device Inspector ") | bold | color(Color::Cyan));
+            if (sel_dev == nullptr) {
+                inspector_lines.push_back(text("  No device profile selected.") | dim);
+            } else {
+                auto hw_matches = matched_hardware_for(*sel_dev, st.detected_devices);
+                Element state_el = sel_dev->enabled
+                                       ? (text("ENABLED") | color(Color::Green) | bold)
+                                       : (text("DISABLED") | color(Color::Yellow) | bold);
+                inspector_lines.push_back(hbox({
+                    text("  Name: ") | dim,
+                    text(device_display_name(*sel_dev)) | bold,
+                    text("   IDs: ") | dim,
+                    text(format_device_id_pair(*sel_dev)),
+                    text("   Status: ") | dim,
+                    state_el,
+                }));
+                if (!st.daemon_connected) {
+                    inspector_lines.push_back(
+                        text("  Hardware: Daemon offline (live match unavailable)") | dim);
+                } else if (hw_matches.empty()) {
+                    inspector_lines.push_back(
+                        text("  Hardware: ○ No matching physical device plugged in") |
+                        color(Color::GrayLight));
+                } else {
+                    const auto& hw = hw_matches.front();
+                    std::string extra =
+                        hw_matches.size() > 1
+                            ? std::format(" (+{} more)", hw_matches.size() - 1)
+                            : "";
+                    Element hw_badge =
+                        hw.grabbed ? (text("● Grabbed") | color(Color::Green) | bold)
+                                   : (text("◐ Connected (not grabbed)") | color(Color::Yellow));
+                    inspector_lines.push_back(hbox({
+                        text("  Hardware: ") | dim,
+                        hw_badge,
+                        text(std::format(" — {} ({}){}", hw.name, hw.path, extra)) | dim,
+                    }));
+                }
+                inspector_lines.push_back(
+                    text("  Tip: Press Enter/'e' to edit profile or toggle Enabled.") | dim);
+            }
+        } else {
+            inspector_lines.push_back(text(" Rule Inspector ") | bold | color(Color::Cyan));
+            const MappingRule* sel_rule = st.model.current_mapping();
+            if (sel_rule == nullptr) {
+                inspector_lines.push_back(text("  No mapping rule selected.") | dim);
+            } else {
+                inspector_lines.push_back(hbox({
+                    text("  From: ") | dim,
+                    text(format_key_combo(sel_rule->from)) | bold,
+                    text("   ->   To: ") | dim,
+                    text(format_key_combo(sel_rule->to)) | bold | color(Color::Green),
+                }));
+                std::string mode_explain =
+                    (sel_rule->mode == TriggerMode::Hold)
+                        ? "HOLD: keeps output pressed while physical trigger is held"
+                        : "TAP: emits an instant press + release on trigger press";
+                inspector_lines.push_back(hbox({
+                    text("  Mode: ") | dim,
+                    text(mode_explain),
+                }));
+                inspector_lines.push_back(hbox({
+                    text("  Desc: ") | dim,
+                    text(sel_rule->description.empty() ? "(none)" : sel_rule->description),
+                }));
+            }
+        }
+
+        auto right_panel =
+            vbox({
+                map_title_el,
+                separator(),
+                map_list_el | reflect(st.mappings_box),
+                separator(),
+                vbox(std::move(inspector_lines)) | size(HEIGHT, GREATER_THAN, 4),
+            }) |
+            borderStyled(ROUNDED, map_focused ? Color::Cyan : Color::GrayDark) | flex;
+
+        // --- Footer (Contextual Hints + Color Status Toast) ---
+        std::string hints =
+            dev_focused
+                ? "[Tab/→] Mappings  [a] Add Dev  [Enter/e] Edit Dev  [Del/x] Del  [u] Undo  [s] Save  [m] Monitor  [g] Settings  [P] Pause  [?] Help  [q] Quit"
+                : "[Tab/←] Devices   [a] Add Rule [Enter/e] Edit Rule [Del/x] Del  [u] Undo  [s] Save  [m] Monitor  [g] Settings  [P] Pause  [?] Help  [q] Quit";
+
+        Color toast_color = Color::White;
+        switch (st.status_tone) {
+            case StatusTone::Info:
+                toast_color = Color::GrayLight;
+                break;
+            case StatusTone::Success:
+                toast_color = Color::Green;
+                break;
+            case StatusTone::Warning:
+                toast_color = Color::Yellow;
+                break;
+            case StatusTone::Error:
+                toast_color = Color::Red;
+                break;
+        }
+
+        std::string hist_badge;
+        if (st.model.can_undo() || st.model.can_redo()) {
+            hist_badge = std::format("Undo:{} Redo:{} │ ",
+                                     st.model.undo_depth(), st.model.redo_depth());
+        }
 
         auto footer = vbox({
-            hbox({btn_save->Render(), btn_pause->Render(), btn_monitor->Render(),
-                  filler(), btn_quit->Render()}),
+            text(" " + hints) | dim,
+            separator(),
             hbox({
-                text(" Status: ") | bold,
-                text(st.status_banner),
+                text(" " + st.status_text) | color(toast_color) | bold,
                 filler(),
+                text(hist_badge) | dim,
                 text("Wayland evdev/uinput ") | dim,
             }),
         });
 
         Element base = vbox({
-            header | border,
+            header | borderRounded,
             hbox({left_panel, right_panel}) | flex,
-            footer | border,
+            footer | borderRounded,
         });
 
+        // --- Modal Overlays ---
         if (st.modal == ModalKind::EditMapping) {
             const bool is_cap = st.capture.active();
-            auto modal_box = vbox({
-                text(st.editing_existing ? " Edit Mapping " : " Add Mapping ") | bold | center,
-                separator(),
-                hbox({text(" From: ") | size(WIDTH, EQUAL, 13), input_from->Render() | flex,
-                      btn_rec_from->Render()}),
-                hbox({text(" To:   ") | size(WIDTH, EQUAL, 13), input_to->Render() | flex,
-                      btn_rec_to->Render()}),
-                hbox({text(" Mode: ") | size(WIDTH, EQUAL, 13), mode_toggle->Render()}),
-                hbox({text(" Desc: ") | size(WIDTH, EQUAL, 13), input_desc->Render() | flex}),
-                is_cap ? (text(st.capture_hint) | color(Color::Yellow) | bold) : text(""),
-                st.form_error.empty() ? text("") : (text(st.form_error) | color(Color::Red)),
-                separator(),
-                hbox({filler(), btn_modal_ok->Render(), btn_modal_cancel->Render()}),
-            }) | border | clear_under | size(WIDTH, GREATER_THAN, 66) | center;
+            std::optional<size_t> edit_idx =
+                st.editing_existing ? std::optional<size_t>(st.edit_mapping_index) : std::nullopt;
+            auto val = validate_mapping_draft(st.form_from, st.form_to, sel_dev, edit_idx);
+
+            auto make_val_line = [](const FieldValidation& fv) -> Element {
+                if (fv.empty) {
+                    return text("   " + fv.message) | dim;
+                }
+                if (fv.valid) {
+                    return text("   ✓ " + fv.message) | color(Color::Green);
+                }
+                return text("   ✗ " + fv.message) | color(Color::Red);
+            };
+
+            Element mode_explain =
+                (st.form_mode == 0)
+                    ? text("   Hold: Output stays held while trigger is held (best for modifiers/keys).") |
+                          dim
+                    : text("   Tap:  Fires instant press + release (best for shortcuts like Alt+Left).") |
+                          dim;
+
+            auto modal_box =
+                vbox({
+                    text(st.editing_existing ? " Edit Mapping Rule " : " Add Mapping Rule ") |
+                        bold | color(Color::Cyan) | center,
+                    separator(),
+                    hbox({text(" From: ") | size(WIDTH, EQUAL, 9), input_from->Render() | flex,
+                          text(" "), btn_rec_from->Render()}),
+                    make_val_line(val.from),
+                    val.duplicate_trigger
+                        ? (text("   ✗ " + val.duplicate_error) | color(Color::Red) | bold)
+                        : text(""),
+                    hbox({text(" To:   ") | size(WIDTH, EQUAL, 9), input_to->Render() | flex,
+                          text(" "), btn_rec_to->Render()}),
+                    make_val_line(val.to),
+                    separator(),
+                    hbox({text(" Mode: ") | size(WIDTH, EQUAL, 9), mode_toggle->Render()}),
+                    mode_explain,
+                    hbox({text(" Desc: ") | size(WIDTH, EQUAL, 9), input_desc->Render() | flex}),
+                    is_cap ? (text(" ● " + st.capture_hint) | color(Color::Yellow) | bold)
+                           : text(""),
+                    st.form_error.empty()
+                        ? text("")
+                        : (text(" ✗ " + st.form_error) | color(Color::Red) | bold),
+                    separator(),
+                    hbox({btn_map_save->Render(), text(" "), btn_open_presets->Render(), filler(),
+                          btn_map_cancel->Render()}),
+                }) |
+                borderStyled(ROUNDED, Color::Cyan) | clear_under |
+                size(WIDTH, GREATER_THAN, 72) | center;
+            return dbox({base, modal_box});
+        }
+
+        if (st.modal == ModalKind::Presets) {
+            auto modal_box =
+                vbox({
+                    text(" Common Remapping Presets ") | bold | color(Color::Cyan) | center,
+                    separator(),
+                    text(" Select a template to fill the mapping form (you can edit it afterward):") |
+                        dim,
+                    preset_menu->Render() | vscroll_indicator | frame | size(HEIGHT, EQUAL, 10),
+                    separator(),
+                    hbox({btn_preset_apply->Render(), filler(), btn_preset_back->Render()}),
+                }) |
+                borderStyled(ROUNDED, Color::Cyan) | clear_under |
+                size(WIDTH, GREATER_THAN, 74) | center;
             return dbox({base, modal_box});
         }
 
         if (st.modal == ModalKind::AddDevice) {
-            auto modal_box = vbox({
-                text(" Add Device Profile ") | bold | center,
-                separator(),
-                text(" Detected hardware (via daemon):"),
-                (st.detected_labels.empty()
-                     ? text(" (daemon offline or no devices detected)") | dim | size(HEIGHT, EQUAL, 5)
-                     : detected_menu->Render() | vscroll_indicator | frame | size(HEIGHT, EQUAL, 6)),
-                btn_add_detected->Render(),
-                separator(),
-                text(" Or match by name substring:"),
-                input_custom_dev->Render(),
-                hbox({btn_add_custom->Render(), filler(), btn_dev_cancel->Render()}),
-            }) | border | clear_under | size(WIDTH, GREATER_THAN, 64) | center;
+            auto val = validate_device_draft(st.dev_form_name, st.dev_form_vid, st.dev_form_pid);
+            Element custom_val =
+                val.valid ? (text(" ✓ Valid profile criteria") | color(Color::Green))
+                          : (text(" ○ " + val.error) | dim);
+
+            auto modal_box =
+                vbox({
+                    text(" Add Device Profile ") | bold | color(Color::Cyan) | center,
+                    separator(),
+                    text(" Option A: Pick detected hardware from daemon:") | bold,
+                    (st.detected_labels.empty()
+                         ? text("   (daemon offline or no devices detected)") | dim |
+                               size(HEIGHT, EQUAL, 4)
+                         : detected_menu->Render() | vscroll_indicator | frame |
+                               size(HEIGHT, EQUAL, 6)),
+                    hbox({btn_add_detected->Render()}),
+                    separator(),
+                    text(" Option B: Match manually (name substring and/or VID/PID):") | bold,
+                    hbox({text(" Name:      ") | size(WIDTH, EQUAL, 13),
+                          input_add_dev_name->Render() | flex}),
+                    hbox({text(" Vendor ID: ") | size(WIDTH, EQUAL, 13),
+                          input_add_dev_vid->Render() | flex}),
+                    hbox({text(" Prod ID:   ") | size(WIDTH, EQUAL, 13),
+                          input_add_dev_pid->Render() | flex}),
+                    custom_val,
+                    st.dev_form_error.empty()
+                        ? text("")
+                        : (text(" ✗ " + st.dev_form_error) | color(Color::Red) | bold),
+                    separator(),
+                    hbox({btn_add_custom->Render(), filler(), btn_add_dev_cancel->Render()}),
+                }) |
+                borderStyled(ROUNDED, Color::Cyan) | clear_under |
+                size(WIDTH, GREATER_THAN, 70) | center;
+            return dbox({base, modal_box});
+        }
+
+        if (st.modal == ModalKind::EditDevice) {
+            auto val = validate_device_draft(st.dev_form_name, st.dev_form_vid, st.dev_form_pid);
+            Element val_el =
+                val.valid ? (text(" ✓ Valid profile criteria") | color(Color::Green))
+                          : (text(" ✗ " + val.error) | color(Color::Red));
+
+            auto modal_box =
+                vbox({
+                    text(" Edit Device Profile ") | bold | color(Color::Cyan) | center,
+                    separator(),
+                    chk_dev_enabled->Render(),
+                    separator(),
+                    hbox({text(" Name:      ") | size(WIDTH, EQUAL, 13),
+                          input_edit_dev_name->Render() | flex}),
+                    hbox({text(" Vendor ID: ") | size(WIDTH, EQUAL, 13),
+                          input_edit_dev_vid->Render() | flex}),
+                    hbox({text(" Prod ID:   ") | size(WIDTH, EQUAL, 13),
+                          input_edit_dev_pid->Render() | flex}),
+                    val_el,
+                    st.dev_form_error.empty()
+                        ? text("")
+                        : (text(" ✗ " + st.dev_form_error) | color(Color::Red) | bold),
+                    separator(),
+                    hbox({btn_edit_dev_save->Render(), filler(), btn_edit_dev_cancel->Render()}),
+                }) |
+                borderStyled(ROUNDED, Color::Cyan) | clear_under |
+                size(WIDTH, GREATER_THAN, 64) | center;
+            return dbox({base, modal_box});
+        }
+
+        if (st.modal == ModalKind::Confirm) {
+            Elements body;
+            for (const auto& line : st.confirm_lines) {
+                body.push_back(text(" " + line));
+            }
+            Color border_col =
+                (st.confirm_ok_tone == BtnTone::Danger) ? Color::Red : Color::Yellow;
+            auto modal_box =
+                vbox({
+                    text(st.confirm_title) | bold | color(border_col) | center,
+                    separator(),
+                    vbox(std::move(body)),
+                    separator(),
+                    hbox({btn_confirm_cancel->Render(), filler(), btn_confirm_ok->Render()}),
+                }) |
+                borderStyled(ROUNDED, border_col) | clear_under |
+                size(WIDTH, GREATER_THAN, 60) | center;
+            return dbox({base, modal_box});
+        }
+
+        if (st.modal == ModalKind::SavePreview) {
+            auto diff = st.model.compute_diff();
+            Elements diff_rows;
+            if (diff.empty()) {
+                diff_rows.push_back(
+                    text(" No pending edits vs saved file. Saving will re-write & reload daemon.") |
+                    dim);
+            } else {
+                for (const auto& entry : diff.entries) {
+                    switch (entry.kind) {
+                        case DiffKind::Added:
+                            diff_rows.push_back(text(" + " + entry.text) | color(Color::Green));
+                            break;
+                        case DiffKind::Modified:
+                            diff_rows.push_back(text(" ~ " + entry.text) | color(Color::Yellow));
+                            break;
+                        case DiffKind::Removed:
+                            diff_rows.push_back(text(" - " + entry.text) | color(Color::Red));
+                            break;
+                    }
+                }
+            }
+
+            std::string summary =
+                diff.empty()
+                    ? "Summary: Up to date"
+                    : std::format("Summary: +{} added   ~{} modified   -{} removed",
+                                  diff.added, diff.modified, diff.removed);
+
+            auto modal_box =
+                vbox({
+                    text(" Save & Apply Configuration ") | bold | color(Color::Cyan) | center,
+                    separator(),
+                    text(" Target: " + st.config_path),
+                    text(st.daemon_connected
+                             ? " Daemon: Connected (will hot-reload immediately after atomic save)"
+                             : " Daemon: Offline (will write YAML atomically to disk only)") |
+                        dim,
+                    text(" " + summary) | bold,
+                    separator(),
+                    vbox(std::move(diff_rows)) | vscroll_indicator | yframe |
+                        size(HEIGHT, LESS_THAN, 12),
+                    st.save_modal_error.empty()
+                        ? text("")
+                        : (text(" ✗ " + st.save_modal_error) | color(Color::Red) | bold),
+                    separator(),
+                    hbox({btn_save_confirm->Render(), text(" "), btn_save_revert->Render(),
+                          filler(), btn_save_cancel->Render()}),
+                }) |
+                borderStyled(ROUNDED, Color::Cyan) | clear_under |
+                size(WIDTH, GREATER_THAN, 70) | center;
+            return dbox({base, modal_box});
+        }
+
+        if (st.modal == ModalKind::UnsavedQuit) {
+            auto diff = st.model.compute_diff();
+            auto modal_box =
+                vbox({
+                    text(" Unsaved Changes ") | bold | color(Color::Yellow) | center,
+                    separator(),
+                    text(std::format(" You have {} unsaved change{} (+{} ~{} -{}).",
+                                     diff.total(), diff.total() == 1 ? "" : "s",
+                                     diff.added, diff.modified, diff.removed)) |
+                        bold,
+                    text(" Choose whether to save before exiting, or cancel to keep editing."),
+                    st.save_modal_error.empty()
+                        ? text("")
+                        : (text(" ✗ " + st.save_modal_error) | color(Color::Red) | bold),
+                    separator(),
+                    hbox({btn_quit_cancel->Render(), filler(), btn_quit_save->Render(), text(" "),
+                          btn_quit_discard->Render()}),
+                }) |
+                borderStyled(ROUNDED, Color::Yellow) | clear_under |
+                size(WIDTH, GREATER_THAN, 64) | center;
+            return dbox({base, modal_box});
+        }
+
+        if (st.modal == ModalKind::Settings) {
+            auto parsed_to = validate_settings_draft(st.settings_timeout_str);
+            Element to_val =
+                parsed_to
+                    ? (text(std::format(" ✓ {} ms (wait before grabbing held keys)", *parsed_to)) |
+                       color(Color::Green))
+                    : (text(" ✗ " + parsed_to.error()) | color(Color::Red));
+
+            auto modal_box =
+                vbox({
+                    text(" Global Settings ") | bold | color(Color::Cyan) | center,
+                    separator(),
+                    hbox({text(" Grab Timeout (ms): ") | size(WIDTH, EQUAL, 21),
+                          input_grab_timeout->Render() | flex}),
+                    to_val,
+                    separator(),
+                    chk_wayland_only->Render(),
+                    st.settings_error.empty()
+                        ? text("")
+                        : (text(" ✗ " + st.settings_error) | color(Color::Red) | bold),
+                    separator(),
+                    hbox({btn_settings_save->Render(), text(" "), btn_settings_revert->Render(),
+                          filler(), btn_settings_cancel->Render()}),
+                }) |
+                borderStyled(ROUNDED, Color::Cyan) | clear_under |
+                size(WIDTH, GREATER_THAN, 66) | center;
             return dbox({base, modal_box});
         }
 
@@ -766,16 +1715,72 @@ int run_tui(const TuiOptions& opts) {
                 lines.push_back(text(" Waiting for input events on grabbed devices...") | dim);
             } else {
                 for (const auto& l : st.monitor_lines) {
-                    lines.push_back(text(l));
+                    lines.push_back(text(" " + l));
+                }
+                if (!st.monitor_frozen) {
+                    lines.back() |= focus;
                 }
             }
-            auto modal_box = vbox({
-                text(" Live Event Monitor ") | bold | center,
-                separator(),
-                vbox(std::move(lines)) | yflex | size(HEIGHT, EQUAL, 18),
-                separator(),
-                hbox({filler(), btn_close_monitor->Render()}),
-            }) | border | clear_under | size(WIDTH, GREATER_THAN, 74) | center;
+            Element status_line =
+                st.monitor_frozen
+                    ? (text(" Display: PAUSED (new events suppressed)") | color(Color::Yellow) |
+                       bold)
+                    : (text(" Display: LIVE (streaming from daemon)") | color(Color::Green));
+
+            auto modal_box =
+                vbox({
+                    text(" Live Event Monitor ") | bold | color(Color::Cyan) | center,
+                    separator(),
+                    status_line,
+                    vbox(std::move(lines)) | vscroll_indicator | yframe | size(HEIGHT, EQUAL, 15),
+                    separator(),
+                    hbox({btn_mon_freeze->Render(), text(" "), btn_mon_clear->Render(), filler(),
+                          btn_mon_close->Render()}),
+                }) |
+                borderStyled(ROUNDED, Color::Cyan) | clear_under |
+                size(WIDTH, GREATER_THAN, 74) | center;
+            return dbox({base, modal_box});
+        }
+
+        if (st.modal == ModalKind::Help) {
+            auto left_col = vbox({
+                text(" Navigation") | bold | color(Color::Cyan),
+                text("   Tab / ← / → / h / l   Switch Devices / Mappings pane"),
+                text("   1 / 2 or Click        Focus Devices or Mappings pane"),
+                text("   ↑ / ↓ / j / k         Move selection within active pane"),
+                text("   Home / End / PgUp/Dn  Jump in active list"),
+                text(""),
+                text(" Safe Editing") | bold | color(Color::Cyan),
+                text("   a                     Add Device or Mapping Rule"),
+                text("   Enter / e             Edit selected Device or Rule"),
+                text("   Del / x               Delete (opens Cancel-first confirm)"),
+                text("   u / Ctrl+R            Undo / Redo (up to 50 steps)"),
+                text("   s / Ctrl+S            Preview diff, Save & Reload daemon"),
+            });
+            auto right_col = vbox({
+                text(" Daemon & Tools") | bold | color(Color::Cyan),
+                text("   P (Shift+P)           Pause / Resume remapping (confirmed)"),
+                text("   m                     Live Event Monitor"),
+                text("   g                     Global Settings & Revert All"),
+                text("   r                     Refresh daemon & hardware status"),
+                text("   q / Ctrl+C            Quit (prompts if unsaved)"),
+                text(""),
+                text(" Key Names & Modes") | bold | color(Color::Cyan),
+                text("   Mouse: BTN_SIDE, BTN_EXTRA, BTN_MIDDLE"),
+                text("   Aliases: CTRL, SHIFT, ALT, SUPER, ESC, SPACE"),
+                text("   Hold: stays pressed | Tap: instant press+release"),
+                text("   In Editor: F2 = Record From, F3 = Record To"),
+            });
+            auto modal_box =
+                vbox({
+                    text(" Help & Key Reference ") | bold | color(Color::Cyan) | center,
+                    separator(),
+                    hbox({left_col | flex, text(" "), separator(), text(" "), right_col | flex}),
+                    separator(),
+                    hbox({filler(), btn_help_close->Render()}),
+                }) |
+                borderStyled(ROUNDED, Color::Cyan) | clear_under |
+                size(WIDTH, GREATER_THAN, 76) | center;
             return dbox({base, modal_box});
         }
 
@@ -783,11 +1788,7 @@ int run_tui(const TuiOptions& opts) {
     });
 
     auto with_keys = CatchEvent(renderer, [&](Event ev) {
-        if (ev == Event::Special("\x03")) {
-            request_exit();
-            return true;
-        }
-
+        // Live input capture swallows everything except Custom redraw and Esc cancel.
         if (st.capture.active()) {
             if (ev == Event::Custom) {
                 return false;
@@ -796,54 +1797,219 @@ int run_tui(const TuiOptions& opts) {
                 stop_capture();
                 return true;
             }
-            // Swallow mouse clicks and keystrokes during capture so they cannot
-            // re-trigger Record/Save/Cancel buttons or type into Input fields.
+            if (ev == Event::Special("\x03")) {
+                stop_capture();
+                return true;
+            }
             return true;
         }
 
+        // Modal event handling
         if (st.modal != ModalKind::None) {
-            if (ev == Event::Escape) {
+            if (ev == Event::Special("\x03")) {
                 stop_capture();
                 stop_monitor();
-                set_modal(ModalKind::None);
+                if (st.model.is_dirty() && st.modal != ModalKind::UnsavedQuit) {
+                    open_unsaved_quit();
+                } else {
+                    request_exit();
+                }
                 return true;
+            }
+            if (ev == Event::Escape) {
+                if (st.modal == ModalKind::Presets) {
+                    set_modal(ModalKind::EditMapping);
+                    input_from->TakeFocus();
+                } else {
+                    stop_capture();
+                    stop_monitor();
+                    set_modal(ModalKind::None);
+                }
+                return true;
+            }
+            if (st.modal == ModalKind::EditMapping) {
+                if (ev == Event::F2) {
+                    start_capture(false);
+                    return true;
+                }
+                if (ev == Event::F3) {
+                    start_capture(true);
+                    return true;
+                }
+            }
+            if (st.modal == ModalKind::Presets && ev == Event::Return) {
+                if (preset_menu->Focused()) {
+                    apply_selected_preset();
+                    return true;
+                }
             }
             return false;
         }
 
-        if (ev == Event::Character('q')) {
-            request_exit();
+        // --- Main Screen (ModalKind::None) ---
+        if (ev == Event::Special("\x03") || ev == Event::Character('q')) {
+            if (st.model.is_dirty()) {
+                open_unsaved_quit();
+            } else {
+                request_exit();
+            }
             return true;
         }
+
+        // Mouse hit-testing strictly switches focus & selects row; never triggers edits/deletes.
+        if (ev.is_mouse()) {
+            const auto& m = ev.mouse();
+            if (m.button == Mouse::Left && m.motion == Mouse::Pressed) {
+                if (st.devices_box.Contain(m.x, m.y)) {
+                    switch_pane(ActivePane::Devices);
+                    device_menu->OnEvent(ev);
+                    st.model.set_selected_device(st.model.selected_device());
+                    rebuild_mapping_labels(st);
+                    return true;
+                }
+                if (st.mappings_box.Contain(m.x, m.y)) {
+                    switch_pane(ActivePane::Mappings);
+                    mapping_menu->OnEvent(ev);
+                    return true;
+                }
+                return true;
+            }
+            if (m.button == Mouse::WheelUp || m.button == Mouse::WheelDown) {
+                if (st.devices_box.Contain(m.x, m.y)) {
+                    device_menu->OnEvent(ev);
+                    st.model.set_selected_device(st.model.selected_device());
+                    rebuild_mapping_labels(st);
+                    return true;
+                }
+                if (st.mappings_box.Contain(m.x, m.y)) {
+                    mapping_menu->OnEvent(ev);
+                    return true;
+                }
+                return true;
+            }
+            return true;
+        }
+
+        // Pane switching (works even when lists are empty)
+        if (ev == Event::Tab || ev == Event::TabReverse) {
+            switch_pane(st.active_pane == ActivePane::Devices ? ActivePane::Mappings
+                                                              : ActivePane::Devices);
+            return true;
+        }
+        if (ev == Event::ArrowLeft || ev == Event::Character('h') || ev == Event::Character('1')) {
+            switch_pane(ActivePane::Devices);
+            return true;
+        }
+        if (ev == Event::ArrowRight || ev == Event::Character('l') || ev == Event::Character('2')) {
+            switch_pane(ActivePane::Mappings);
+            return true;
+        }
+
+        // Vertical navigation strictly isolated inside the active pane
+        auto forward_to_active_menu = [&](Event nav_ev) {
+            if (st.active_pane == ActivePane::Devices) {
+                device_menu->OnEvent(nav_ev);
+                st.model.set_selected_device(st.model.selected_device());
+                rebuild_mapping_labels(st);
+            } else {
+                mapping_menu->OnEvent(nav_ev);
+            }
+        };
+
+        if (ev == Event::ArrowUp || ev == Event::ArrowDown || ev == Event::Home ||
+            ev == Event::End || ev == Event::PageUp || ev == Event::PageDown) {
+            forward_to_active_menu(ev);
+            return true;
+        }
+        if (ev == Event::Character('k')) {
+            forward_to_active_menu(Event::ArrowUp);
+            return true;
+        }
+        if (ev == Event::Character('j')) {
+            forward_to_active_menu(Event::ArrowDown);
+            return true;
+        }
+
+        // Context-aware primary actions
         if (ev == Event::Character('a')) {
-            open_add_mapping();
+            if (st.active_pane == ActivePane::Devices) {
+                open_add_device();
+            } else {
+                open_add_mapping();
+            }
             return true;
         }
-        if (ev == Event::Character('e')) {
-            open_edit_mapping();
+        if (ev == Event::Return || ev == Event::Character('e')) {
+            if (st.active_pane == ActivePane::Devices) {
+                open_edit_device();
+            } else {
+                open_edit_mapping();
+            }
+            return true;
+        }
+        if (ev == Event::Delete || ev == Event::Character('x')) {
+            if (st.active_pane == ActivePane::Devices) {
+                open_confirm(ConfirmAction::DeleteDevice);
+            } else {
+                open_confirm(ConfirmAction::DeleteMapping);
+            }
             return true;
         }
         if (ev == Event::Character('d')) {
-            delete_mapping();
+            set_status(st, StatusTone::Info,
+                       "Safe mode: press 'x' or Del to delete (with confirmation)");
             return true;
         }
-        if (ev == Event::Character('s')) {
-            save_and_reload();
+
+        // Undo / Redo
+        if (ev == Event::Character('u')) {
+            if (auto msg = st.model.undo(); msg) {
+                sync_labels();
+                set_status(st, StatusTone::Info, *msg);
+            } else {
+                set_status(st, StatusTone::Info, "Nothing to undo");
+            }
             return true;
         }
-        if (ev == Event::Character('p')) {
-            toggle_pause();
+        if (ev == Event::Special("\x12")) {  // Ctrl+R
+            if (auto msg = st.model.redo(); msg) {
+                sync_labels();
+                set_status(st, StatusTone::Info, *msg);
+            } else {
+                set_status(st, StatusTone::Info, "Nothing to redo");
+            }
+            return true;
+        }
+
+        // Save, Pause, Monitor, Settings, Refresh, Help
+        if (ev == Event::Character('s') || ev == Event::Special("\x13")) {  // s or Ctrl+S
+            open_save_preview();
+            return true;
+        }
+        if (ev == Event::Character('P')) {
+            open_confirm(ConfirmAction::TogglePause);
             return true;
         }
         if (ev == Event::Character('m')) {
             open_monitor();
             return true;
         }
-        if (ev == Event::Character('r')) {
-            refresh_daemon_state(st, client);
-            st.status_banner = "Refreshed daemon status";
+        if (ev == Event::Character('g')) {
+            open_settings();
             return true;
         }
+        if (ev == Event::Character('r')) {
+            refresh_daemon_state(st, client);
+            sync_labels();
+            set_status(st, StatusTone::Info, "Refreshed daemon & hardware status");
+            return true;
+        }
+        if (ev == Event::Character('?') || ev == Event::F1) {
+            set_modal(ModalKind::Help);
+            btn_help_close->TakeFocus();
+            return true;
+        }
+
         return false;
     });
 

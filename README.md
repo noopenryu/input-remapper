@@ -67,14 +67,19 @@ mouse-remap pause / resume          # Temporarily bypass remapping
 
 | Key | Action |
 | :--- | :--- |
-| `a` | Add mapping to selected device |
-| `e` | Edit selected mapping |
-| `d` | Delete selected mapping |
-| `s` | Save YAML atomically & reload daemon |
-| `p` | Pause / Resume daemon remapping |
+| `Tab` / `←` / `→` / `1` / `2` | Switch between `[1] Devices` and `[2] Mappings` panes |
+| `↑` / `↓` / `j` / `k` | Move selection strictly within active pane |
+| `a` | Add device profile (in Devices) or mapping rule (in Mappings) |
+| `Enter` / `e` | Edit selected device profile or mapping rule |
+| `Del` / `x` | Delete selected device or mapping (Cancel-first confirmation) |
+| `u` / `Ctrl+R` | Undo / Redo last configuration change |
+| `s` / `Ctrl+S` | Preview diff, save YAML atomically & reload daemon |
+| `g` | Global settings (`grab_timeout_ms`, `wayland_only`) & Revert All |
+| `P` (`Shift+P`) | Pause / Resume daemon remapping (with confirmation) |
 | `m` | Open Live Event Monitor |
-| `r` | Refresh daemon status & devices |
-| `q` | Quit |
+| `r` | Refresh daemon & hardware status |
+| `?` / `F1` | Open Help & Key Reference |
+| `q` / `Ctrl+C` | Quit (prompts Save / Discard / Cancel if unsaved changes exist) |
 
 ## YAML Configuration Reference
 

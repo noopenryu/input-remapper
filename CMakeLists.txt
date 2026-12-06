@@ -69,6 +69,7 @@ target_link_libraries(mouse-remapd
 
 add_executable(mouse-remap
     src/tui/ipc_client.cpp
+    src/tui/tui_model.cpp
     src/tui/tui_app.cpp
     src/tui/cli.cpp
     src/tui/main.cpp
@@ -85,12 +86,14 @@ target_link_libraries(mouse-remap
 enable_testing()
 add_executable(umr_tests
     src/tui/ipc_client.cpp
+    src/tui/tui_model.cpp
     src/daemon/ipc_server.cpp
     tests/test_key_codes.cpp
     tests/test_config.cpp
     tests/test_remap_engine.cpp
     tests/test_ipc_protocol.cpp
     tests/test_ipc_stream.cpp
+    tests/test_tui_model.cpp
 )
 target_link_libraries(umr_tests
     PRIVATE

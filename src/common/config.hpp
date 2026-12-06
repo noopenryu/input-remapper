@@ -23,6 +23,8 @@ struct MappingRule {
     std::vector<uint16_t> to;
     TriggerMode mode{TriggerMode::Hold};
     std::string description;
+
+    bool operator==(const MappingRule&) const = default;
 };
 
 struct DeviceProfile {
@@ -31,6 +33,8 @@ struct DeviceProfile {
     std::optional<uint16_t> product_id;
     bool enabled{true};
     std::vector<MappingRule> mappings;
+
+    bool operator==(const DeviceProfile&) const = default;
 };
 
 struct AppConfig {
@@ -38,6 +42,8 @@ struct AppConfig {
     uint32_t grab_timeout_ms{500};
     bool wayland_only{true};
     std::vector<DeviceProfile> devices;
+
+    bool operator==(const AppConfig&) const = default;
 };
 
 /// Parses and validates YAML configuration from a string.
