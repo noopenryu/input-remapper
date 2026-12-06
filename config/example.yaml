@@ -1,0 +1,50 @@
+version: 1
+
+settings:
+  # Wait up to 500ms for held keys/buttons to be released before grabbing a device
+  grab_timeout_ms: 500
+  # Enforce Wayland session check in the TUI
+  wayland_only: true
+
+devices:
+  # Match by substring of device name (and optional vendor_id / product_id)
+  - name: "Logitech MX Master"
+    enabled: true
+    mappings:
+      # Mouse button -> key combination (tap emits press+release immediately)
+      - from: BTN_SIDE
+        to: [KEY_LEFTALT, KEY_LEFT]
+        mode: tap
+        description: "Browser Back"
+
+      - from: BTN_EXTRA
+        to: [KEY_LEFTALT, KEY_RIGHT]
+        mode: tap
+        description: "Browser Forward"
+
+      # Mouse button -> single key (hold preserves key hold/release semantics)
+      - from: BTN_MIDDLE
+        to: KEY_LEFTMETA
+        mode: hold
+        description: "GNOME Activities Overview"
+
+  - name: "Keychron"
+    enabled: true
+    mappings:
+      # Key -> single key
+      - from: KEY_CAPSLOCK
+        to: KEY_ESC
+        mode: hold
+        description: "CapsLock to Escape"
+
+      # Key -> key combination
+      - from: KEY_F13
+        to: [KEY_LEFTCTRL, KEY_LEFTSHIFT, KEY_T]
+        mode: tap
+        description: "New Terminal Tab"
+
+      # Key combination -> single key
+      - from: [KEY_LEFTALT, KEY_H]
+        to: KEY_LEFT
+        mode: hold
+        description: "Vim-style Left"

@@ -1,0 +1,22 @@
+[Unit]
+Description=Ubuntu Mouse & Input Remapper Daemon (evdev/uinput)
+After=systemd-udevd.service local-fs.target
+Wants=systemd-udevd.service
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/mouse-remapd --config /etc/ubuntu-mouse-remap/config.yaml
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=ubuntu-mouse-remap
+RuntimeDirectoryMode=0755
+CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ProtectSystem=strict
+ReadWritePaths=/etc/ubuntu-mouse-remap /run/ubuntu-mouse-remap /dev/input /dev/uinput
+
+[Install]
+WantedBy=multi-user.target

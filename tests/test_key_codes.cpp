@@ -1,0 +1,41 @@
+#include "common/key_codes.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <linux/input-event-codes.h>
+
+TEST_CASE("key_code_from_name resolves canonical and aliased names", "[key_codes]") {
+    REQUIRE(umr::key_code_from_name("KEY_A") == KEY_A);
+    REQUIRE(umr::key_code_from_name("key_esc") == KEY_ESC);
+    REQUIRE(umr::key_code_from_name("BTN_SIDE") == BTN_SIDE);
+    REQUIRE(umr::key_code_from_name("  ctrl  ") == KEY_LEFTCTRL);
+    REQUIRE(umr::key_code_from_name("super") == KEY_LEFTMETA);
+    REQUIRE(umr::key_code_from_name("mouse_side") == BTN_SIDE);
+    REQUIRE(umr::key_code_from_name("mouse_forward") == BTN_EXTRA);
+    REQUIRE(umr::key_code_from_name("c") == KEY_C);
+    REQUIRE_FALSE(umr::key_code_from_name("NOT_A_REAL_KEY").has_value());
+    REQUIRE_FALSE(umr::key_code_from_name("").has_value());
+}
+
+TEST_CASE("parse_key_combo_string and format_key_combo round-trip", "[key_codes]") {
+    auto parsed = umr::parse_key_combo_string("ctrl + shift + t");
+    REQUIRE(parsed.has_value());
+    REQUIRE(parsed->size() == 3);
+    REQUIRE((*parsed)[0] == KEY_LEFTCTRL);
+    REQUIRE((*parsed)[1] == KEY_LEFTSHIFT);
+    REQUIRE((*parsed)[2] == KEY_T);
+
+    REQUIRE(umr::format_key_combo(*parsed) == "KEY_LEFTCTRL + KEY_LEFTSHIFT + KEY_T");
+    REQUIRE_FALSE(umr::parse_key_combo_string("KEY_A + BOGUS").has_value());
+    REQUIRE_FALSE(umr::parse_key_combo_string("   ").has_value());
+}
+
+TEST_CASE("modifier and mouse button classification", "[key_codes]") {
+    REQUIRE(umr::is_modifier_key(KEY_LEFTCTRL));
+    REQUIRE(umr::is_modifier_key(KEY_RIGHTALT));
+    REQUIRE_FALSE(umr::is_modifier_key(KEY_A));
+
+    REQUIRE(umr::is_mouse_button(BTN_LEFT));
+    REQUIRE(umr::is_mouse_button(BTN_SIDE));
+    REQUIRE(umr::is_mouse_button(BTN_TASK));
+    REQUIRE_FALSE(umr::is_mouse_button(KEY_SPACE));
+}

@@ -1,2 +1,85 @@
 # ubuntu-mouse-remap
-An Ubuntu mouse remap to binding keyboard shortcuts for personal usage
+
+High-performance kernel-level (`evdev` / `uinput`) input remapping daemon and Terminal UI written in **Modern C++26** for **Ubuntu 26.04+ (Wayland)**.
+
+## Features
+
+- **Zero-allocation hot path**: Single-threaded `epoll` loop with O(1) trigger lookup (`RemapEngine`) — no heap allocations or lock contention at high mouse polling rates.
+- **Multi-device simultaneous remapping**: Grab and remap multiple mice and keyboards independently, with `libudev` USB/Bluetooth hotplug support.
+- **Flexible mappings**:
+  - Mouse button → key or key combination (`BTN_SIDE -> KEY_LEFTALT + KEY_LEFT`)
+  - Key → key (`KEY_CAPSLOCK -> KEY_ESC`)
+  - Key → key combination (`KEY_F13 -> KEY_LEFTCTRL + KEY_LEFTSHIFT + KEY_T`)
+  - Key combination → key / combination (`KEY_LEFTALT + KEY_H -> KEY_LEFT`)
+  - `hold` (preserves hold/repeat/release) and `tap` (atomic press+release on trigger) modes.
+- **Interactive Terminal UI (`mouse-remap`)**:
+  - Built with FTXUI 5.0 for configuring YAML profiles, live-capturing physical keys/mouse buttons from the daemon, monitoring live events, and hot-reloading without restarting.
+- **Wayland-native**: Works across GNOME/Mutter, KDE/KWin, Sway, and Hyprland via `uinput` + `libinput`.
+
+## Dependencies (Ubuntu 26.04+)
+
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  build-essential cmake ninja-build pkg-config \
+  libevdev-dev libudev-dev libyaml-cpp-dev libftxui-dev libsystemd-dev catch2
+```
+
+## Build & Test
+
+```bash
+cmake --preset release
+cmake --build --preset release
+ctest --preset release --output-on-failure
+```
+
+## Installation (Systemd + udev)
+
+See [INSTALL.md](INSTALL.md) for the complete step-by-step installation, permissions, update, and uninstall guide. Quick summary:
+
+```bash
+sudo cmake --install build/release --prefix /usr/local
+sudo mkdir -p /etc/ubuntu-mouse-remap
+sudo cp /usr/local/share/ubuntu-mouse-remap/example.yaml /etc/ubuntu-mouse-remap/config.yaml
+sudo chown -R root:input /etc/ubuntu-mouse-remap && sudo chmod 2775 /etc/ubuntu-mouse-remap && sudo chmod 664 /etc/ubuntu-mouse-remap/config.yaml
+sudo usermod -aG input "$USER"
+sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
+sudo systemctl daemon-reload
+sudo systemctl enable --now mouse-remapd
+```
+
+> Log out and back in after adding your user to the `input` group so group membership takes effect.
+
+## Usage
+
+### Terminal UI & CLI (`mouse-remap`)
+
+```bash
+mouse-remap                         # Launch interactive TUI
+mouse-remap --config ./my.yaml      # Edit a specific YAML config
+mouse-remap validate config.yaml    # Validate YAML syntax and key names
+mouse-remap devices                 # List detected physical keyboards/mice
+mouse-remap status                  # Show daemon status and counters
+mouse-remap reload                  # Hot-reload daemon config
+mouse-remap pause / resume          # Temporarily bypass remapping
+```
+
+#### TUI Keybindings
+
+| Key | Action |
+| :--- | :--- |
+| `a` | Add mapping to selected device |
+| `e` | Edit selected mapping |
+| `d` | Delete selected mapping |
+| `s` | Save YAML atomically & reload daemon |
+| `p` | Pause / Resume daemon remapping |
+| `m` | Open Live Event Monitor |
+| `r` | Refresh daemon status & devices |
+| `q` | Quit |
+
+## YAML Configuration Reference
+
+See [config/example.yaml](config/example.yaml) for a full annotated example.
+
+- `from` / `to`: Accepts canonical Linux `KEY_*` / `BTN_*` names, friendly aliases (`CTRL`, `SHIFT`, `ALT`, `SUPER`, `ESC`, `MOUSE_SIDE`, `MOUSE_EXTRA`), `"KEY_A + KEY_B"` strings, or YAML lists (`[KEY_LEFTCTRL, KEY_C]`).
+- `mode`: `hold` (default) or `tap`.
+- `name`, `vendor_id`, `product_id`: Match physical devices (case-insensitive substring match on `name`, exact hex/decimal match on `vendor_id`/`product_id`).

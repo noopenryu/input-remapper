@@ -1,0 +1,166 @@
+#include "tui/cli.hpp"
+
+#include "common/config.hpp"
+#include "tui/ipc_client.hpp"
+#include "tui/tui_app.hpp"
+
+#include <print>
+#include <string_view>
+
+namespace umr {
+namespace {
+
+void print_help() {
+    std::println(
+        "Usage: mouse-remap [COMMAND] [OPTIONS]\n\n"
+        "Terminal UI & CLI for ubuntu-mouse-remap (Ubuntu Wayland evdev/uinput).\n\n"
+        "Commands:\n"
+        "  tui (default)              Launch interactive Terminal UI\n"
+        "  devices                    List physical input devices seen by daemon\n"
+        "  status                     Show daemon status\n"
+        "  reload                     Reload daemon configuration\n"
+        "  validate <path>            Validate a YAML configuration file\n"
+        "  pause                      Pause active remapping\n"
+        "  resume                     Resume active remapping\n\n"
+        "Options:\n"
+        "  --config <path>            Config file path (default: {})\n"
+        "  --socket <path>            Daemon IPC socket path (default: {})\n"
+        "  --ignore-wayland-check     Allow TUI even if WAYLAND_DISPLAY is unset\n"
+        "  -h, --help                 Show this help message\n"
+        "  --version                  Show version",
+        kDefaultConfigPath, kDefaultSocketPath);
+}
+
+}  // namespace
+
+int run_cli(const std::vector<std::string>& args) {
+    std::string command = "tui";
+    std::string config_path(kDefaultConfigPath);
+    std::string socket_path(kDefaultSocketPath);
+    std::string positional;
+    bool ignore_wayland = false;
+    bool has_config_flag = false;
+
+    size_t i = 0;
+    if (!args.empty() && !args[0].starts_with('-')) {
+        command = args[0];
+        i = 1;
+    }
+
+    for (; i < args.size(); ++i) {
+        const std::string& arg = args[i];
+        if (arg == "-h" || arg == "--help") {
+            print_help();
+            return 0;
+        }
+        if (arg == "--version") {
+            std::println("ubuntu-mouse-remap 0.1.0");
+            return 0;
+        }
+        if (arg == "--ignore-wayland-check") {
+            ignore_wayland = true;
+        } else if (arg == "--config" && i + 1 < args.size()) {
+            config_path = args[++i];
+            has_config_flag = true;
+        } else if (arg == "--socket" && i + 1 < args.size()) {
+            socket_path = args[++i];
+        } else if (!arg.starts_with('-') && positional.empty()) {
+            positional = arg;
+        } else {
+            std::println(stderr, "Unknown or incomplete argument: {}", arg);
+            return 1;
+        }
+    }
+
+    if (command == "tui") {
+        return run_tui(TuiOptions{config_path, socket_path, ignore_wayland});
+    }
+
+    if (command == "validate") {
+        std::string target = positional.empty() ? config_path : positional;
+        auto res = load_config(target);
+        if (!res) {
+            std::println(stderr, "INVALID '{}': {}", target, res.error());
+            return 1;
+        }
+        size_t rule_total = 0;
+        for (const auto& d : res->devices) {
+            rule_total += d.mappings.size();
+        }
+        std::println("VALID '{}': {} device profile(s), {} mapping(s)",
+                     target, res->devices.size(), rule_total);
+        return 0;
+    }
+
+    IpcClient client(socket_path);
+
+    if (command == "status") {
+        auto st = client.get_status();
+        if (!st) {
+            std::println(stderr, "Error: {}", st.error());
+            return 1;
+        }
+        std::println("Status:           {}", st->paused ? "paused" : "active");
+        std::println("Config:           {}", st->config_path);
+        std::println("Uptime:           {}s", st->uptime_sec);
+        std::println("Grabbed devices:  {}", st->active_devices);
+        std::println("Events processed: {}", st->events_processed);
+        return 0;
+    }
+
+    if (command == "devices") {
+        auto devs = client.list_devices();
+        if (!devs) {
+            std::println(stderr, "Error: {}", devs.error());
+            return 1;
+        }
+        if (devs->empty()) {
+            std::println("No eligible keyboard/mouse devices detected.");
+            return 0;
+        }
+        for (const auto& d : *devs) {
+            std::println("{} | {} [{:04x}:{:04x}] | {}{} | grabbed={} | profile='{}'",
+                         d.path, d.name, d.vendor_id, d.product_id,
+                         d.is_keyboard ? "KBD " : "",
+                         d.is_mouse ? "MOUSE" : "",
+                         d.grabbed ? "yes" : "no",
+                         d.matched_profile);
+        }
+        return 0;
+    }
+
+    if (command == "reload") {
+        auto res = client.reload(has_config_flag ? config_path : std::string{});
+        if (!res) {
+            std::println(stderr, "Reload failed: {}", res.error());
+            return 1;
+        }
+        std::println("Configuration reloaded.");
+        return 0;
+    }
+
+    if (command == "pause") {
+        auto res = client.set_paused(true);
+        if (!res) {
+            std::println(stderr, "Pause failed: {}", res.error());
+            return 1;
+        }
+        std::println("Remapping paused.");
+        return 0;
+    }
+
+    if (command == "resume") {
+        auto res = client.set_paused(false);
+        if (!res) {
+            std::println(stderr, "Resume failed: {}", res.error());
+            return 1;
+        }
+        std::println("Remapping resumed.");
+        return 0;
+    }
+
+    std::println(stderr, "Unknown command '{}'. Run 'mouse-remap --help' for usage.", command);
+    return 1;
+}
+
+}  // namespace umr
