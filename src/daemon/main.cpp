@@ -2,6 +2,7 @@
 #include "common/logger.hpp"
 #include "daemon/daemon_app.hpp"
 
+#include <csignal>
 #include <print>
 #include <string_view>
 
@@ -23,6 +24,7 @@ void print_help() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    std::signal(SIGPIPE, SIG_IGN);
     umr::DaemonOptions opts;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg(argv[i]);

@@ -26,6 +26,9 @@ void copy_event_codes(const libevdev* src, libevdev* dst, unsigned int type, uns
         }
         if (type == EV_ABS) {
             const input_absinfo* info = libevdev_get_abs_info(src, code);
+            if (info == nullptr) {
+                continue;
+            }
             libevdev_enable_event_code(dst, type, code, info);
         } else if (type == EV_REP) {
             int val = libevdev_get_event_value(src, type, code);

@@ -1,0 +1,452 @@
+#include "daemon/ipc_server.hpp"
+#include "tui/capture_state.hpp"
+#include "tui/ipc_client.hpp"
+
+#include <atomic>
+#include <catch2/catch_test_macros.hpp>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <mutex>
+#include <poll.h>
+#include <string>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+namespace {
+
+class TempSocketPath {
+public:
+    TempSocketPath() {
+        static std::atomic<uint64_t> counter{0};
+        path_ = std::format("/tmp/umr_stream_test_{}_{}.sock",
+                            ::getpid(), counter.fetch_add(1, std::memory_order_relaxed));
+        ::unlink(path_.c_str());
+    }
+    ~TempSocketPath() { ::unlink(path_.c_str()); }
+
+    TempSocketPath(const TempSocketPath&) = delete;
+    TempSocketPath& operator=(const TempSocketPath&) = delete;
+
+    [[nodiscard]] const std::string& path() const noexcept { return path_; }
+
+private:
+    std::string path_;
+};
+
+class MockUnixServer {
+public:
+    explicit MockUnixServer(std::string socket_path) : path_(std::move(socket_path)) {
+        listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        REQUIRE(listen_fd_ >= 0);
+
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        REQUIRE(path_.size() < sizeof(addr.sun_path));
+        std::memcpy(addr.sun_path, path_.c_str(), path_.size() + 1);
+        REQUIRE(::bind(listen_fd_, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+        REQUIRE(::listen(listen_fd_, 8) == 0);
+    }
+
+    ~MockUnixServer() {
+        if (listen_fd_ >= 0) {
+            ::close(listen_fd_);
+            listen_fd_ = -1;
+        }
+    }
+
+    MockUnixServer(const MockUnixServer&) = delete;
+    MockUnixServer& operator=(const MockUnixServer&) = delete;
+
+    [[nodiscard]] int accept_one(int timeout_ms = 2000) const {
+        pollfd pfd{listen_fd_, POLLIN, 0};
+        if (::poll(&pfd, 1, timeout_ms) <= 0) {
+            return -1;
+        }
+        return ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+    }
+
+    static bool send_str(int fd, std::string_view data) {
+        size_t sent = 0;
+        while (sent < data.size()) {
+            ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+            if (n <= 0) {
+                return false;
+            }
+            sent += static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    static std::string recv_line(int fd) {
+        std::string out;
+        char ch = 0;
+        while (::recv(fd, &ch, 1, 0) == 1) {
+            out.push_back(ch);
+            if (ch == '\n') {
+                break;
+            }
+        }
+        return out;
+    }
+
+private:
+    std::string path_;
+    int listen_fd_{-1};
+};
+
+}  // namespace
+
+TEST_CASE("CaptureRecorder handles mouse buttons, chords, stray releases, and cancellation",
+          "[capture]") {
+    umr::CaptureRecorder rec;
+    REQUIRE_FALSE(rec.active());
+
+    const uint64_t g1 = rec.begin(false);
+    REQUIRE(rec.active());
+    REQUIRE_FALSE(rec.target_to());
+
+    // Stray release from clicking the "Record From" button before pressing any new button.
+    auto s0 = rec.on_event(g1, {"Mouse", "BTN_LEFT", 0});
+    REQUIRE(s0.kind == umr::CaptureStepKind::Ignored);
+    REQUIRE(rec.active());
+
+    // Empty key names and key repeats are ignored.
+    REQUIRE(rec.on_event(g1, {"Mouse", "", 1}).kind == umr::CaptureStepKind::Ignored);
+    REQUIRE(rec.on_event(g1, {"Mouse", "BTN_SIDE", 2}).kind == umr::CaptureStepKind::Ignored);
+
+    // Stale generation is ignored.
+    REQUIRE(rec.on_event(g1 - 1, {"Mouse", "BTN_SIDE", 1}).kind == umr::CaptureStepKind::Ignored);
+
+    // Single mouse button press & release.
+    auto s1 = rec.on_event(g1, {"Mouse", "BTN_SIDE", 1});
+    REQUIRE(s1.kind == umr::CaptureStepKind::Updated);
+    REQUIRE(s1.text == "BTN_SIDE");
+    REQUIRE(rec.active());
+
+    auto s2 = rec.on_event(g1, {"Mouse", "BTN_SIDE", 0});
+    REQUIRE(s2.kind == umr::CaptureStepKind::Completed);
+    REQUIRE(s2.text == "BTN_SIDE");
+    REQUIRE_FALSE(rec.active());
+
+    // Multi-key chord for target_to = true.
+    const uint64_t g2 = rec.begin(true);
+    REQUIRE(rec.target_to());
+    REQUIRE(rec.on_event(g2, {"Kbd", "KEY_LEFTCTRL", 1}).text == "KEY_LEFTCTRL");
+    REQUIRE(rec.on_event(g2, {"Mouse", "BTN_EXTRA", 1}).text == "KEY_LEFTCTRL + BTN_EXTRA");
+    // Releasing one key while another is still held must not complete yet.
+    REQUIRE(rec.on_event(g2, {"Mouse", "BTN_EXTRA", 0}).kind == umr::CaptureStepKind::Ignored);
+    REQUIRE(rec.active());
+
+    auto done = rec.on_event(g2, {"Kbd", "KEY_LEFTCTRL", 0});
+    REQUIRE(done.kind == umr::CaptureStepKind::Completed);
+    REQUIRE(done.text == "KEY_LEFTCTRL + BTN_EXTRA");
+    REQUIRE_FALSE(rec.active());
+
+    // Cancel invalidates active capture and old generation.
+    const uint64_t g3 = rec.begin(false);
+    REQUIRE(rec.on_event(g3, {"Mouse", "BTN_MIDDLE", 1}).kind == umr::CaptureStepKind::Updated);
+    rec.cancel();
+    REQUIRE_FALSE(rec.active());
+    REQUIRE(rec.on_event(g3, {"Mouse", "BTN_MIDDLE", 0}).kind == umr::CaptureStepKind::Ignored);
+}
+
+TEST_CASE("StreamSession::stop inside on_event callback does not deadlock", "[ipc][stream]") {
+    TempSocketPath sock;
+    MockUnixServer server(sock.path());
+
+    std::jthread server_thread([&](std::stop_token) {
+        int cfd = server.accept_one();
+        if (cfd < 0) return;
+        (void)MockUnixServer::recv_line(cfd);
+        (void)MockUnixServer::send_str(
+            cfd,
+            "OK capturing\n"
+            "CAPTURE Logitech MX Master\tBTN_SIDE\t1\n"
+            "CAPTURE Logitech MX Master\tBTN_SIDE\t0\n"
+            "CAPTURE Logitech MX Master\tBTN_LEFT\t1\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        ::close(cfd);
+    });
+
+    umr::IpcClient::StreamSession session;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::vector<std::string> seen_events;
+    bool got_error = false;
+    bool released = false;
+
+    auto res = session.start_capture(
+        sock.path(),
+        [&](const umr::ipc::CaptureEvent& ev) {
+            {
+                std::scoped_lock lk(mu);
+                seen_events.push_back(std::format("{}:{}", ev.key_name, ev.value));
+                if (ev.value == 0) {
+                    released = true;
+                }
+            }
+            if (ev.value == 0) {
+                // Reproduces the exact self-stop from inside worker callback that previously
+                // threw EDEADLK / deadlocked.
+                session.stop();
+                cv.notify_all();
+            }
+        },
+        [&](const std::string&) {
+            std::scoped_lock lk(mu);
+            got_error = true;
+            cv.notify_all();
+        });
+    REQUIRE(res.has_value());
+
+    {
+        std::unique_lock lk(mu);
+        REQUIRE(cv.wait_for(lk, std::chrono::seconds(2), [&] { return released; }));
+    }
+
+    session.stop();
+    server_thread.join();
+
+    REQUIRE_FALSE(session.active());
+    REQUIRE_FALSE(got_error);
+    REQUIRE(seen_events == std::vector<std::string>{"BTN_SIDE:1", "BTN_SIDE:0"});
+}
+
+TEST_CASE("StreamSession::stop inside on_error callback does not deadlock", "[ipc][stream]") {
+    TempSocketPath sock;
+    MockUnixServer server(sock.path());
+
+    std::jthread server_thread([&](std::stop_token) {
+        int cfd = server.accept_one();
+        if (cfd < 0) return;
+        (void)MockUnixServer::recv_line(cfd);
+        (void)MockUnixServer::send_str(cfd, "ERR capture rejected\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        ::close(cfd);
+    });
+
+    umr::IpcClient::StreamSession session;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::string error_msg;
+
+    auto res = session.start_capture(
+        sock.path(),
+        [](const umr::ipc::CaptureEvent&) {},
+        [&](const std::string& err) {
+            session.stop();
+            {
+                std::scoped_lock lk(mu);
+                error_msg = err;
+            }
+            cv.notify_all();
+        });
+    REQUIRE(res.has_value());
+
+    {
+        std::unique_lock lk(mu);
+        REQUIRE(cv.wait_for(lk, std::chrono::seconds(2), [&] { return !error_msg.empty(); }));
+    }
+    REQUIRE(error_msg == "capture rejected");
+
+    session.stop();
+    server_thread.join();
+    REQUIRE_FALSE(session.active());
+}
+
+TEST_CASE("StreamSession concurrent stop() stress test has no ABBA deadlock or race",
+          "[ipc][stream]") {
+    for (int iter = 0; iter < 40; ++iter) {
+        TempSocketPath sock;
+        MockUnixServer server(sock.path());
+
+        std::atomic<bool> stop_srv{false};
+        std::jthread server_thread([&](std::stop_token) {
+            int cfd = server.accept_one();
+            if (cfd < 0) return;
+            (void)MockUnixServer::recv_line(cfd);
+            (void)MockUnixServer::send_str(cfd, "OK capturing\n");
+            while (!stop_srv.load(std::memory_order_acquire)) {
+                if (!MockUnixServer::send_str(
+                        cfd,
+                        "CAPTURE Mouse\tBTN_SIDE\t1\nCAPTURE Mouse\tBTN_SIDE\t0\n")) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            ::close(cfd);
+        });
+
+        umr::IpcClient::StreamSession session;
+        std::atomic<bool> saw_event{false};
+        auto res = session.start_capture(
+            sock.path(),
+            [&](const umr::ipc::CaptureEvent&) {
+                saw_event.store(true, std::memory_order_release);
+                session.stop();
+            },
+            [](const std::string&) {});
+        REQUIRE(res.has_value());
+
+        while (!saw_event.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        session.stop();
+        stop_srv.store(true, std::memory_order_release);
+        server_thread.join();
+        REQUIRE_FALSE(session.active());
+    }
+}
+
+TEST_CASE("StreamSession rapid start/stop/restart wakes immediately via eventfd", "[ipc][stream]") {
+    TempSocketPath sock;
+    MockUnixServer server(sock.path());
+
+    std::atomic<bool> done{false};
+    std::jthread server_thread([&](std::stop_token) {
+        std::vector<int> fds;
+        while (!done.load(std::memory_order_acquire)) {
+            int cfd = server.accept_one(50);
+            if (cfd >= 0) {
+                (void)MockUnixServer::recv_line(cfd);
+                (void)MockUnixServer::send_str(cfd, "OK streaming\n");
+                fds.push_back(cfd);
+            }
+        }
+        for (int fd : fds) {
+            ::close(fd);
+        }
+    });
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::atomic<int> unexpected_errors{0};
+    {
+        umr::IpcClient::StreamSession session;
+        for (int i = 0; i < 25; ++i) {
+            auto r1 = session.start_capture(
+                sock.path(),
+                [](const umr::ipc::CaptureEvent&) {},
+                [&](const std::string&) { ++unexpected_errors; });
+            REQUIRE(r1.has_value());
+
+            auto r2 = session.start_monitor(
+                sock.path(),
+                [](const umr::ipc::MonitorEvent&) {},
+                [&](const std::string&) { ++unexpected_errors; });
+            REQUIRE(r2.has_value());
+
+            session.stop();
+        }
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+
+    done.store(true, std::memory_order_release);
+    server_thread.join();
+
+    REQUIRE(unexpected_errors.load() == 0);
+    // 50 start+stop cycles should complete quickly via eventfd (not 50 x 100ms = 5s).
+    REQUIRE(elapsed < std::chrono::seconds(3));
+}
+
+TEST_CASE("IpcServer and IpcClient end-to-end streaming and dead-client cleanup", "[ipc][stream]") {
+    TempSocketPath sock;
+    umr::IpcServer server;
+    REQUIRE(server.start(sock.path()).has_value());
+
+    std::atomic<bool> run_loop{true};
+    std::mutex srv_mu;
+    std::vector<int> client_fds;
+
+    auto fd_cb = [&](int fd, bool add) {
+        if (add) {
+            client_fds.push_back(fd);
+        } else {
+            std::erase(client_fds, fd);
+        }
+    };
+    auto cmd_cb = [&](const umr::ipc::Command& cmd, int cfd) -> std::string {
+        if (cmd.kind == umr::ipc::CommandKind::CaptureStart) {
+            server.set_capturing(cfd, true);
+            return "OK capturing\n";
+        }
+        if (cmd.kind == umr::ipc::CommandKind::MonitorStart) {
+            server.set_monitoring(cfd, true);
+            return "OK monitoring\n";
+        }
+        return "ERR unsupported\n";
+    };
+
+    std::jthread srv_thread([&](std::stop_token) {
+        while (run_loop.load(std::memory_order_acquire)) {
+            {
+                std::scoped_lock lk(srv_mu);
+                server.accept_pending(fd_cb);
+                auto snapshot = client_fds;
+                for (int cfd : snapshot) {
+                    server.handle_client_read(cfd, cmd_cb, fd_cb);
+                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    });
+
+    umr::IpcClient::StreamSession session;
+    std::mutex ev_mu;
+    std::condition_variable ev_cv;
+    std::vector<std::string> captured;
+
+    REQUIRE(session
+                .start_capture(
+                    sock.path(),
+                    [&](const umr::ipc::CaptureEvent& ev) {
+                        {
+                            std::scoped_lock lk(ev_mu);
+                            captured.push_back(std::format("{}:{}", ev.key_name, ev.value));
+                        }
+                        ev_cv.notify_all();
+                    },
+                    [](const std::string&) {})
+                .has_value());
+
+    // Wait until server registers capturing client.
+    for (int i = 0; i < 100; ++i) {
+        {
+            std::scoped_lock lk(srv_mu);
+            if (server.has_capturing_clients()) {
+                break;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    {
+        std::scoped_lock lk(srv_mu);
+        REQUIRE(server.has_capturing_clients());
+        server.broadcast_capture({"MX Master", "BTN_SIDE", 1}, fd_cb);
+        server.broadcast_capture({"MX Master", "BTN_SIDE", 0}, fd_cb);
+    }
+
+    {
+        std::unique_lock lk(ev_mu);
+        REQUIRE(ev_cv.wait_for(lk, std::chrono::seconds(2), [&] { return captured.size() == 2; }));
+    }
+    REQUIRE(captured == std::vector<std::string>{"BTN_SIDE:1", "BTN_SIDE:0"});
+
+    // Close client and verify server cleans up dead streaming client on broadcast/read.
+    session.stop();
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    {
+        std::scoped_lock lk(srv_mu);
+        server.broadcast_capture({"MX Master", "BTN_LEFT", 1}, fd_cb);
+        REQUIRE_FALSE(server.has_capturing_clients());
+    }
+
+    run_loop.store(false, std::memory_order_release);
+    srv_thread.join();
+    server.stop();
+}

@@ -1,9 +1,12 @@
 #include "tui/tui_app.hpp"
 
 #include "common/key_codes.hpp"
+#include "tui/capture_state.hpp"
 #include "tui/ipc_client.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
@@ -12,9 +15,7 @@
 #include <ftxui/component/event.hpp>
 #include <ftxui/component/screen_interactive.hpp>
 #include <ftxui/dom/elements.hpp>
-#include <mutex>
 #include <print>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -45,32 +46,40 @@ struct TuiState {
 
     ModalKind modal{ModalKind::None};
 
-    // Edit/Add Mapping Modal fields
+    // Edit/Add Mapping Modal fields (main-thread-only)
     bool editing_existing{false};
     size_t edit_mapping_index{0};
     std::string form_from;
     std::string form_to;
     std::string form_desc;
+    int form_from_cursor{0};
+    int form_to_cursor{0};
+    int form_desc_cursor{0};
     int form_mode{0};  // 0 = hold, 1 = tap
     std::string form_error;
 
-    // Capture state
-    bool capturing{false};
-    bool capture_target_to{false};
+    // Capture state (main-thread-only via screen.Post)
+    CaptureRecorder capture;
     std::string capture_hint;
-    std::mutex capture_mu;
-    std::vector<std::string> captured_chord;
-    std::set<std::string> held_during_capture;
 
     // Add Device Modal fields
     int selected_detected{0};
     std::vector<std::string> detected_labels;
     std::string custom_device_name;
+    int custom_dev_cursor{0};
 
-    // Monitor Modal state
-    std::mutex monitor_mu;
+    // Monitor Modal state (main-thread-only via screen.Post)
+    uint64_t monitor_gen{0};
     std::deque<std::string> monitor_lines;
 };
+
+DeviceProfile* current_device(TuiState& st) {
+    if (st.selected_device < 0 ||
+        static_cast<size_t>(st.selected_device) >= st.config.devices.size()) {
+        return nullptr;
+    }
+    return &st.config.devices[static_cast<size_t>(st.selected_device)];
+}
 
 void rebuild_device_labels(TuiState& st) {
     st.device_labels.clear();
@@ -93,14 +102,12 @@ void rebuild_device_labels(TuiState& st) {
 
 void rebuild_mapping_labels(TuiState& st) {
     st.mapping_labels.clear();
-    if (st.config.devices.empty() ||
-        st.selected_device < 0 ||
-        st.selected_device >= static_cast<int>(st.config.devices.size())) {
+    const DeviceProfile* dev = current_device(st);
+    if (dev == nullptr) {
         st.selected_mapping = 0;
         return;
     }
-    const auto& mappings = st.config.devices[static_cast<size_t>(st.selected_device)].mappings;
-    for (const auto& rule : mappings) {
+    for (const auto& rule : dev->mappings) {
         std::string from_str = format_key_combo(rule.from);
         std::string to_str = format_key_combo(rule.to);
         std::string mode_str(trigger_mode_to_string(rule.mode));
@@ -138,15 +145,13 @@ void refresh_daemon_state(TuiState& st, const IpcClient& client) {
             std::format("{} [{:04x}:{:04x}] {}({})",
                         d.name, d.vendor_id, d.product_id, kinds, d.path));
     }
-}
-
-std::string join_captured(const std::vector<std::string>& keys) {
-    std::string out;
-    for (size_t i = 0; i < keys.size(); ++i) {
-        if (i > 0) out += " + ";
-        out += keys[i];
+    if (st.detected_labels.empty()) {
+        st.selected_detected = 0;
+    } else if (st.selected_detected >= static_cast<int>(st.detected_labels.size())) {
+        st.selected_detected = static_cast<int>(st.detected_labels.size()) - 1;
+    } else if (st.selected_detected < 0) {
+        st.selected_detected = 0;
     }
-    return out;
 }
 
 }  // namespace
@@ -187,60 +192,110 @@ int run_tui(const TuiOptions& opts) {
     }
 
     IpcClient client(opts.socket_path);
-    IpcClient::StreamSession stream;
     refresh_daemon_state(st, client);
     rebuild_device_labels(st);
     rebuild_mapping_labels(st);
 
     using namespace ftxui;
     auto screen = ScreenInteractive::Fullscreen();
+    // Declared AFTER `screen` and `st` (and `ui_closing` BEFORE `stream`) so C++
+    // reverse destruction always joins any worker thread before `ui_closing`, `screen`, or `st` is destroyed.
+    std::atomic<bool> ui_closing{false};
+    IpcClient::StreamSession stream;
+
+    int active_modal_idx = 0;
+    auto set_modal = [&](ModalKind next) {
+        st.modal = next;
+        switch (next) {
+            case ModalKind::None:
+                active_modal_idx = 0;
+                break;
+            case ModalKind::EditMapping:
+                active_modal_idx = 1;
+                break;
+            case ModalKind::AddDevice:
+                active_modal_idx = 2;
+                break;
+            case ModalKind::Monitor:
+                active_modal_idx = 3;
+                break;
+        }
+    };
+
+    auto stop_capture = [&] {
+        st.capture.cancel();
+        st.capture_hint.clear();
+        stream.stop();
+    };
+
+    auto stop_monitor = [&] {
+        ++st.monitor_gen;
+        stream.stop();
+    };
+
+    auto request_exit = [&] {
+        ui_closing.store(true, std::memory_order_release);
+        stop_capture();
+        stop_monitor();
+        screen.Exit();
+    };
 
     // Main panel controls
     auto device_menu = Menu(&st.device_labels, &st.selected_device);
     auto mapping_menu = Menu(&st.mapping_labels, &st.selected_mapping);
 
     auto open_add_mapping = [&] {
-        if (st.config.devices.empty()) {
+        if (current_device(st) == nullptr) {
             st.status_banner = "Add a device profile first";
             return;
         }
+        stop_capture();
         st.editing_existing = false;
         st.form_from.clear();
         st.form_to.clear();
         st.form_desc.clear();
+        st.form_from_cursor = 0;
+        st.form_to_cursor = 0;
+        st.form_desc_cursor = 0;
         st.form_mode = 0;
         st.form_error.clear();
-        st.capturing = false;
-        st.modal = ModalKind::EditMapping;
+        set_modal(ModalKind::EditMapping);
     };
 
     auto open_edit_mapping = [&] {
-        if (st.config.devices.empty()) return;
-        auto& mappings = st.config.devices[static_cast<size_t>(st.selected_device)].mappings;
-        if (mappings.empty() || st.selected_mapping < 0 ||
-            st.selected_mapping >= static_cast<int>(mappings.size())) {
+        DeviceProfile* dev = current_device(st);
+        if (dev == nullptr) {
             return;
         }
-        const auto& rule = mappings[static_cast<size_t>(st.selected_mapping)];
+        if (dev->mappings.empty() || st.selected_mapping < 0 ||
+            static_cast<size_t>(st.selected_mapping) >= dev->mappings.size()) {
+            return;
+        }
+        stop_capture();
+        const auto& rule = dev->mappings[static_cast<size_t>(st.selected_mapping)];
         st.editing_existing = true;
         st.edit_mapping_index = static_cast<size_t>(st.selected_mapping);
         st.form_from = format_key_combo(rule.from);
         st.form_to = format_key_combo(rule.to);
         st.form_desc = rule.description;
+        st.form_from_cursor = static_cast<int>(st.form_from.size());
+        st.form_to_cursor = static_cast<int>(st.form_to.size());
+        st.form_desc_cursor = static_cast<int>(st.form_desc.size());
         st.form_mode = (rule.mode == TriggerMode::Tap) ? 1 : 0;
         st.form_error.clear();
-        st.capturing = false;
-        st.modal = ModalKind::EditMapping;
+        set_modal(ModalKind::EditMapping);
     };
 
     auto delete_mapping = [&] {
-        if (st.config.devices.empty()) return;
-        auto& mappings = st.config.devices[static_cast<size_t>(st.selected_device)].mappings;
-        if (mappings.empty() || st.selected_mapping < 0 ||
-            st.selected_mapping >= static_cast<int>(mappings.size())) {
+        DeviceProfile* dev = current_device(st);
+        if (dev == nullptr) {
             return;
         }
-        mappings.erase(mappings.begin() + st.selected_mapping);
+        if (dev->mappings.empty() || st.selected_mapping < 0 ||
+            static_cast<size_t>(st.selected_mapping) >= dev->mappings.size()) {
+            return;
+        }
+        dev->mappings.erase(dev->mappings.begin() + st.selected_mapping);
         st.dirty = true;
         rebuild_device_labels(st);
         rebuild_mapping_labels(st);
@@ -282,22 +337,29 @@ int run_tui(const TuiOptions& opts) {
     auto open_add_device = [&] {
         refresh_daemon_state(st, client);
         st.custom_device_name.clear();
+        st.custom_dev_cursor = 0;
         st.selected_detected = 0;
-        st.modal = ModalKind::AddDevice;
+        set_modal(ModalKind::AddDevice);
     };
 
     auto toggle_device_enabled = [&] {
-        if (st.config.devices.empty()) return;
-        auto& dev = st.config.devices[static_cast<size_t>(st.selected_device)];
-        dev.enabled = !dev.enabled;
+        DeviceProfile* dev = current_device(st);
+        if (dev == nullptr) {
+            return;
+        }
+        dev->enabled = !dev->enabled;
         st.dirty = true;
         rebuild_device_labels(st);
-        st.status_banner = std::format("Device '{}' {}", dev.name, dev.enabled ? "enabled" : "disabled");
+        st.status_banner =
+            std::format("Device '{}' {}", dev->name, dev->enabled ? "enabled" : "disabled");
     };
 
     auto remove_device = [&] {
-        if (st.config.devices.empty()) return;
-        auto name = st.config.devices[static_cast<size_t>(st.selected_device)].name;
+        DeviceProfile* dev = current_device(st);
+        if (dev == nullptr) {
+            return;
+        }
+        auto name = dev->name;
         st.config.devices.erase(st.config.devices.begin() + st.selected_device);
         st.dirty = true;
         rebuild_device_labels(st);
@@ -310,35 +372,47 @@ int run_tui(const TuiOptions& opts) {
             st.status_banner = "Cannot monitor: daemon is offline";
             return;
         }
-        {
-            std::scoped_lock lk(st.monitor_mu);
-            st.monitor_lines.clear();
-        }
+        stop_capture();
+        const uint64_t gen = ++st.monitor_gen;
+        st.monitor_lines.clear();
+
         auto res = stream.start_monitor(
             opts.socket_path,
-            [&](const ipc::MonitorEvent& ev) {
-                {
-                    std::scoped_lock lk(st.monitor_mu);
+            [&st, &screen, &ui_closing, gen](const ipc::MonitorEvent& ev) {
+                if (ui_closing.load(std::memory_order_acquire)) {
+                    return;
+                }
+                screen.Post([&st, &screen, &ui_closing, gen, ev]() {
+                    if (ui_closing.load(std::memory_order_acquire) ||
+                        gen != st.monitor_gen || st.modal != ModalKind::Monitor) {
+                        return;
+                    }
                     st.monitor_lines.push_back(
                         std::format("[{}] {} -> {}", ev.device_name, ev.input_desc, ev.output_desc));
                     while (st.monitor_lines.size() > 50) {
                         st.monitor_lines.pop_front();
                     }
-                }
-                screen.PostEvent(Event::Custom);
+                    screen.PostEvent(Event::Custom);
+                });
             },
-            [&](const std::string& err) {
-                {
-                    std::scoped_lock lk(st.monitor_mu);
-                    st.monitor_lines.push_back(std::format("! {}", err));
+            [&st, &screen, &ui_closing, gen](const std::string& err) {
+                if (ui_closing.load(std::memory_order_acquire)) {
+                    return;
                 }
-                screen.PostEvent(Event::Custom);
+                screen.Post([&st, &screen, &ui_closing, gen, err]() {
+                    if (ui_closing.load(std::memory_order_acquire) ||
+                        gen != st.monitor_gen || st.modal != ModalKind::Monitor) {
+                        return;
+                    }
+                    st.monitor_lines.push_back(std::format("! {}", err));
+                    screen.PostEvent(Event::Custom);
+                });
             });
         if (!res) {
             st.status_banner = res.error();
             return;
         }
-        st.modal = ModalKind::Monitor;
+        set_modal(ModalKind::Monitor);
     };
 
     // Main buttons
@@ -352,7 +426,7 @@ int run_tui(const TuiOptions& opts) {
     auto btn_save = Button("Save & Apply [s]", save_and_reload);
     auto btn_pause = Button("Pause/Resume [p]", toggle_pause);
     auto btn_monitor = Button("Monitor [m]", open_monitor);
-    auto btn_quit = Button("Quit [q]", [&] { screen.Exit(); });
+    auto btn_quit = Button("Quit [q]", [&] { request_exit(); });
 
     auto main_container = Container::Vertical({
         Container::Horizontal({
@@ -368,11 +442,21 @@ int run_tui(const TuiOptions& opts) {
         Container::Horizontal({btn_save, btn_pause, btn_monitor, btn_quit}),
     });
 
+    auto make_singleline_input = [](std::string* content, const char* placeholder, int* cursor_pos) {
+        InputOption opt = InputOption::Default();
+        opt.multiline = false;
+        opt.cursor_position = cursor_pos;
+        return Input(content, placeholder, std::move(opt));
+    };
+
     // Edit Mapping Modal controls
     std::vector<std::string> mode_entries{"Hold", "Tap"};
-    auto input_from = Input(&st.form_from, "e.g. BTN_SIDE or KEY_LEFTALT + KEY_H");
-    auto input_to = Input(&st.form_to, "e.g. KEY_LEFTCTRL + KEY_C");
-    auto input_desc = Input(&st.form_desc, "Optional description");
+    auto input_from = make_singleline_input(
+        &st.form_from, "e.g. BTN_SIDE or KEY_LEFTALT + KEY_H", &st.form_from_cursor);
+    auto input_to = make_singleline_input(
+        &st.form_to, "e.g. KEY_LEFTCTRL + KEY_C", &st.form_to_cursor);
+    auto input_desc = make_singleline_input(
+        &st.form_desc, "Optional description", &st.form_desc_cursor);
     auto mode_toggle = Radiobox(&mode_entries, &st.form_mode);
 
     auto start_capture = [&](bool for_to) {
@@ -380,59 +464,57 @@ int run_tui(const TuiOptions& opts) {
             st.form_error = "Daemon offline: type key names manually (e.g. BTN_SIDE)";
             return;
         }
-        {
-            std::scoped_lock lk(st.capture_mu);
-            st.captured_chord.clear();
-            st.held_during_capture.clear();
-            st.capture_target_to = for_to;
-            st.capture_hint = "Press key or mouse button now (release to apply)...";
-            st.capturing = true;
-        }
+        st.form_error.clear();
+        const uint64_t gen = st.capture.begin(for_to);
+        st.capture_hint = "Press key or mouse button now (release to apply, Esc to cancel)...";
+
         auto res = stream.start_capture(
             opts.socket_path,
-            [&](const ipc::CaptureEvent& ev) {
-                bool finish = false;
-                std::string result_text;
-                {
-                    std::scoped_lock lk(st.capture_mu);
-                    if (!st.capturing) return;
-                    if (ev.value == 1) {
-                        st.held_during_capture.insert(ev.key_name);
-                        if (std::ranges::find(st.captured_chord, ev.key_name) ==
-                            st.captured_chord.end()) {
-                            st.captured_chord.push_back(ev.key_name);
-                        }
-                        st.capture_hint = std::format("Captured: {} (release to confirm)",
-                                                      join_captured(st.captured_chord));
-                    } else if (ev.value == 0) {
-                        st.held_during_capture.erase(ev.key_name);
-                        if (!st.captured_chord.empty() && st.held_during_capture.empty()) {
-                            result_text = join_captured(st.captured_chord);
-                            st.capturing = false;
-                            finish = true;
-                        }
-                    }
+            [&st, &screen, &stream, &ui_closing, gen](const ipc::CaptureEvent& ev) {
+                if (ui_closing.load(std::memory_order_acquire)) {
+                    return;
                 }
-                if (finish) {
-                    if (for_to) {
-                        st.form_to = result_text;
-                    } else {
-                        st.form_from = result_text;
+                screen.Post([&st, &screen, &stream, &ui_closing, gen, ev]() {
+                    if (ui_closing.load(std::memory_order_acquire)) {
+                        return;
                     }
-                    stream.stop();
-                }
-                screen.PostEvent(Event::Custom);
+                    auto step = st.capture.on_event(gen, ev);
+                    if (step.kind == CaptureStepKind::Updated) {
+                        st.capture_hint = std::format(
+                            "Captured: {} (release to confirm, Esc to cancel)", step.text);
+                        screen.PostEvent(Event::Custom);
+                    } else if (step.kind == CaptureStepKind::Completed) {
+                        if (st.capture.target_to()) {
+                            st.form_to = std::move(step.text);
+                            st.form_to_cursor = static_cast<int>(st.form_to.size());
+                        } else {
+                            st.form_from = std::move(step.text);
+                            st.form_from_cursor = static_cast<int>(st.form_from.size());
+                        }
+                        st.capture_hint.clear();
+                        stream.stop();
+                        screen.PostEvent(Event::Custom);
+                    }
+                });
             },
-            [&](const std::string& err) {
-                {
-                    std::scoped_lock lk(st.capture_mu);
-                    st.capturing = false;
-                    st.form_error = err;
+            [&st, &screen, &ui_closing, gen](const std::string& err) {
+                if (ui_closing.load(std::memory_order_acquire)) {
+                    return;
                 }
-                screen.PostEvent(Event::Custom);
+                screen.Post([&st, &screen, &ui_closing, gen, err]() {
+                    if (ui_closing.load(std::memory_order_acquire) ||
+                        gen != st.capture.generation() || !st.capture.active()) {
+                        return;
+                    }
+                    st.capture.cancel();
+                    st.capture_hint.clear();
+                    st.form_error = err;
+                    screen.PostEvent(Event::Custom);
+                });
             });
         if (!res) {
-            st.capturing = false;
+            st.capture.cancel();
+            st.capture_hint.clear();
             st.form_error = res.error();
         }
     };
@@ -440,6 +522,13 @@ int run_tui(const TuiOptions& opts) {
     auto btn_rec_from = Button("Record From", [&] { start_capture(false); });
     auto btn_rec_to = Button("Record To", [&] { start_capture(true); });
     auto btn_modal_ok = Button("Save Rule", [&] {
+        DeviceProfile* dev = current_device(st);
+        if (dev == nullptr) {
+            stop_capture();
+            set_modal(ModalKind::None);
+            return;
+        }
+
         auto parsed_from = parse_key_combo_string(st.form_from);
         if (!parsed_from) {
             st.form_error = std::format("Invalid 'From': {}", parsed_from.error());
@@ -461,31 +550,28 @@ int run_tui(const TuiOptions& opts) {
         rule.mode = (st.form_mode == 1) ? TriggerMode::Tap : TriggerMode::Hold;
         rule.description = st.form_desc;
 
-        auto& dev = st.config.devices[static_cast<size_t>(st.selected_device)];
-        auto backup = dev.mappings;
-        if (st.editing_existing) {
-            dev.mappings[st.edit_mapping_index] = std::move(rule);
+        auto backup = dev->mappings;
+        if (st.editing_existing && st.edit_mapping_index < dev->mappings.size()) {
+            dev->mappings[st.edit_mapping_index] = std::move(rule);
         } else {
-            dev.mappings.push_back(std::move(rule));
+            dev->mappings.push_back(std::move(rule));
         }
         if (auto valid = validate_config(st.config); !valid) {
-            dev.mappings = std::move(backup);
+            dev->mappings = std::move(backup);
             st.form_error = valid.error();
             return;
         }
 
-        stream.stop();
-        st.capturing = false;
+        stop_capture();
         st.dirty = true;
-        st.modal = ModalKind::None;
+        set_modal(ModalKind::None);
         rebuild_device_labels(st);
         rebuild_mapping_labels(st);
         st.status_banner = "Rule updated (press 's' to save & apply)";
     });
     auto btn_modal_cancel = Button("Cancel", [&] {
-        stream.stop();
-        st.capturing = false;
-        st.modal = ModalKind::None;
+        stop_capture();
+        set_modal(ModalKind::None);
     });
 
     auto edit_modal_container = Container::Vertical({
@@ -498,7 +584,8 @@ int run_tui(const TuiOptions& opts) {
 
     // Add Device Modal controls
     auto detected_menu = Menu(&st.detected_labels, &st.selected_detected);
-    auto input_custom_dev = Input(&st.custom_device_name, "Custom device name substring");
+    auto input_custom_dev = make_singleline_input(
+        &st.custom_device_name, "Custom device name substring", &st.custom_dev_cursor);
     auto btn_add_detected = Button("Add Selected", [&] {
         if (st.detected_devices.empty() || st.selected_detected < 0 ||
             st.selected_detected >= static_cast<int>(st.detected_devices.size())) {
@@ -513,7 +600,7 @@ int run_tui(const TuiOptions& opts) {
         st.config.devices.push_back(std::move(prof));
         st.selected_device = static_cast<int>(st.config.devices.size()) - 1;
         st.dirty = true;
-        st.modal = ModalKind::None;
+        set_modal(ModalKind::None);
         rebuild_device_labels(st);
         rebuild_mapping_labels(st);
         st.status_banner = "Added detected device profile";
@@ -528,12 +615,12 @@ int run_tui(const TuiOptions& opts) {
         st.config.devices.push_back(std::move(prof));
         st.selected_device = static_cast<int>(st.config.devices.size()) - 1;
         st.dirty = true;
-        st.modal = ModalKind::None;
+        set_modal(ModalKind::None);
         rebuild_device_labels(st);
         rebuild_mapping_labels(st);
         st.status_banner = "Added custom device profile";
     });
-    auto btn_dev_cancel = Button("Cancel", [&] { st.modal = ModalKind::None; });
+    auto btn_dev_cancel = Button("Cancel", [&] { set_modal(ModalKind::None); });
 
     auto add_dev_modal_container = Container::Vertical({
         detected_menu,
@@ -544,12 +631,11 @@ int run_tui(const TuiOptions& opts) {
 
     // Monitor Modal controls
     auto btn_close_monitor = Button("Close [Esc]", [&] {
-        stream.stop();
-        st.modal = ModalKind::None;
+        stop_monitor();
+        set_modal(ModalKind::None);
     });
     auto monitor_modal_container = Container::Vertical({btn_close_monitor});
 
-    int active_modal_idx = 0;
     auto root_container = Container::Tab(
         {main_container, edit_modal_container, add_dev_modal_container, monitor_modal_container},
         &active_modal_idx);
@@ -607,11 +693,8 @@ int run_tui(const TuiOptions& opts) {
         }) | border | size(WIDTH, EQUAL, 38);
 
         std::string right_title = " Mappings ";
-        if (!st.config.devices.empty() && st.selected_device >= 0 &&
-            st.selected_device < static_cast<int>(st.config.devices.size())) {
-            right_title = std::format(
-                " Mappings: {} ",
-                st.config.devices[static_cast<size_t>(st.selected_device)].name);
+        if (const DeviceProfile* dev = current_device(st); dev != nullptr) {
+            right_title = std::format(" Mappings: {} ", dev->name);
         }
 
         auto right_panel = vbox({
@@ -642,13 +725,7 @@ int run_tui(const TuiOptions& opts) {
         });
 
         if (st.modal == ModalKind::EditMapping) {
-            std::string cap_text;
-            bool is_cap = false;
-            {
-                std::scoped_lock lk(st.capture_mu);
-                is_cap = st.capturing;
-                cap_text = st.capture_hint;
-            }
+            const bool is_cap = st.capture.active();
             auto modal_box = vbox({
                 text(st.editing_existing ? " Edit Mapping " : " Add Mapping ") | bold | center,
                 separator(),
@@ -658,7 +735,7 @@ int run_tui(const TuiOptions& opts) {
                       btn_rec_to->Render()}),
                 hbox({text(" Mode: ") | size(WIDTH, EQUAL, 13), mode_toggle->Render()}),
                 hbox({text(" Desc: ") | size(WIDTH, EQUAL, 13), input_desc->Render() | flex}),
-                is_cap ? (text(cap_text) | color(Color::Yellow) | bold) : text(""),
+                is_cap ? (text(st.capture_hint) | color(Color::Yellow) | bold) : text(""),
                 st.form_error.empty() ? text("") : (text(st.form_error) | color(Color::Red)),
                 separator(),
                 hbox({filler(), btn_modal_ok->Render(), btn_modal_cancel->Render()}),
@@ -685,14 +762,11 @@ int run_tui(const TuiOptions& opts) {
 
         if (st.modal == ModalKind::Monitor) {
             Elements lines;
-            {
-                std::scoped_lock lk(st.monitor_mu);
-                if (st.monitor_lines.empty()) {
-                    lines.push_back(text(" Waiting for input events on grabbed devices...") | dim);
-                } else {
-                    for (const auto& l : st.monitor_lines) {
-                        lines.push_back(text(l));
-                    }
+            if (st.monitor_lines.empty()) {
+                lines.push_back(text(" Waiting for input events on grabbed devices...") | dim);
+            } else {
+                for (const auto& l : st.monitor_lines) {
+                    lines.push_back(text(l));
                 }
             }
             auto modal_box = vbox({
@@ -709,18 +783,36 @@ int run_tui(const TuiOptions& opts) {
     });
 
     auto with_keys = CatchEvent(renderer, [&](Event ev) {
+        if (ev == Event::Special("\x03")) {
+            request_exit();
+            return true;
+        }
+
+        if (st.capture.active()) {
+            if (ev == Event::Custom) {
+                return false;
+            }
+            if (ev == Event::Escape) {
+                stop_capture();
+                return true;
+            }
+            // Swallow mouse clicks and keystrokes during capture so they cannot
+            // re-trigger Record/Save/Cancel buttons or type into Input fields.
+            return true;
+        }
+
         if (st.modal != ModalKind::None) {
             if (ev == Event::Escape) {
-                stream.stop();
-                st.capturing = false;
-                st.modal = ModalKind::None;
+                stop_capture();
+                stop_monitor();
+                set_modal(ModalKind::None);
                 return true;
             }
             return false;
         }
 
         if (ev == Event::Character('q')) {
-            screen.Exit();
+            request_exit();
             return true;
         }
         if (ev == Event::Character('a')) {
@@ -756,7 +848,9 @@ int run_tui(const TuiOptions& opts) {
     });
 
     screen.Loop(with_keys);
-    stream.stop();
+    ui_closing.store(true, std::memory_order_release);
+    stop_capture();
+    stop_monitor();
     return 0;
 }
 

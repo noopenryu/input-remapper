@@ -97,6 +97,56 @@ devices:
 )");
         REQUIRE_FALSE(res.has_value());
     }
+
+    SECTION("non-scalar name") {
+        auto res = umr::load_config_from_string(R"(
+version: 1
+devices:
+  - name: [a, b]
+    mappings:
+      - from: BTN_SIDE
+        to: KEY_A
+)");
+        REQUIRE_FALSE(res.has_value());
+    }
+
+    SECTION("non-scalar mode") {
+        auto res = umr::load_config_from_string(R"(
+version: 1
+devices:
+  - name: "Mouse"
+    mappings:
+      - from: BTN_SIDE
+        to: KEY_A
+        mode: [tap]
+)");
+        REQUIRE_FALSE(res.has_value());
+    }
+
+    SECTION("non-scalar description") {
+        auto res = umr::load_config_from_string(R"(
+version: 1
+devices:
+  - name: "Mouse"
+    mappings:
+      - from: BTN_SIDE
+        to: KEY_A
+        description: {a: 1}
+)");
+        REQUIRE_FALSE(res.has_value());
+    }
+
+    SECTION("null name without vendor or product ID") {
+        auto res = umr::load_config_from_string(R"(
+version: 1
+devices:
+  - name: ~
+    mappings:
+      - from: BTN_SIDE
+        to: KEY_A
+)");
+        REQUIRE_FALSE(res.has_value());
+    }
 }
 
 TEST_CASE("save_config_atomic and load_config round-trip", "[config]") {

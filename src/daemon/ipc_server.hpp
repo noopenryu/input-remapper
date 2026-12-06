@@ -42,8 +42,10 @@ public:
     [[nodiscard]] bool has_capturing_clients() const noexcept;
     [[nodiscard]] bool has_monitoring_clients() const noexcept;
 
-    void broadcast_capture(const ipc::CaptureEvent& ev);
-    void broadcast_monitor(const ipc::MonitorEvent& ev);
+    void broadcast_capture(const ipc::CaptureEvent& ev,
+                           const FdChangeCallback& on_fd_change = {});
+    void broadcast_monitor(const ipc::MonitorEvent& ev,
+                           const FdChangeCallback& on_fd_change = {});
 
 private:
     struct ClientState {

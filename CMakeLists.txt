@@ -84,10 +84,13 @@ target_link_libraries(mouse-remap
 
 enable_testing()
 add_executable(umr_tests
+    src/tui/ipc_client.cpp
+    src/daemon/ipc_server.cpp
     tests/test_key_codes.cpp
     tests/test_config.cpp
     tests/test_remap_engine.cpp
     tests/test_ipc_protocol.cpp
+    tests/test_ipc_stream.cpp
 )
 target_link_libraries(umr_tests
     PRIVATE
@@ -101,10 +104,16 @@ include(Catch)
 catch_discover_tests(umr_tests)
 
 include(GNUInstallDirs)
+configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/packaging/mouse-remapd.service.in
+    ${CMAKE_CURRENT_BINARY_DIR}/mouse-remapd.service
+    @ONLY
+)
+
 install(TARGETS mouse-remapd mouse-remap
     RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
 )
-install(FILES packaging/mouse-remapd.service
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/mouse-remapd.service
     DESTINATION lib/systemd/system
 )
 install(FILES packaging/99-ubuntu-mouse-remap.rules
@@ -113,3 +122,32 @@ install(FILES packaging/99-ubuntu-mouse-remap.rules
 install(FILES config/example.yaml
     DESTINATION ${CMAKE_INSTALL_DATADIR}/ubuntu-mouse-remap
 )
+
+set(UMR_DEB_REVISION "1" CACHE STRING "Debian package revision")
+
+set(CPACK_GENERATOR "DEB")
+set(CPACK_PACKAGE_NAME "ubuntu-mouse-remap")
+set(CPACK_PACKAGE_VENDOR "ubuntu-mouse-remap")
+set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
+set(CPACK_PACKAGE_CONTACT "noopenryu <noopenryu@users.noreply.github.com>")
+set(CPACK_PACKAGE_HOMEPAGE_URL "https://github.com/noopenryu/ubuntu-mouse-remap")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Kernel-level evdev/uinput mouse and input remapper daemon & TUI")
+set(CPACK_PACKAGE_DESCRIPTION
+    "High-performance kernel-level (evdev/uinput) input remapping daemon (mouse-remapd)
+and interactive Terminal UI / CLI (mouse-remap) for Ubuntu 26.04+ on Wayland.
+Supports simultaneous multi-device remapping, USB/Bluetooth hotplug, and
+mouse-button/key to key/combination mappings."
+)
+set(CPACK_PACKAGING_INSTALL_PREFIX "/usr")
+set(CPACK_STRIP_FILES ON)
+set(CPACK_DEBIAN_PACKAGE_RELEASE "${UMR_DEB_REVISION}")
+set(CPACK_DEBIAN_FILE_NAME DEB-DEFAULT)
+set(CPACK_DEBIAN_PACKAGE_SECTION "utils")
+set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
+set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
+set(CPACK_DEBIAN_PACKAGE_DEPENDS "systemd, udev")
+set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
+    "${CMAKE_CURRENT_SOURCE_DIR}/packaging/debian/postinst;${CMAKE_CURRENT_SOURCE_DIR}/packaging/debian/prerm;${CMAKE_CURRENT_SOURCE_DIR}/packaging/debian/postrm"
+)
+
+include(CPack)

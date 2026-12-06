@@ -1,0 +1,59 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        mkdir -p /etc/ubuntu-mouse-remap
+        if [ ! -f /etc/ubuntu-mouse-remap/config.yaml ] && [ -f /usr/share/ubuntu-mouse-remap/example.yaml ]; then
+            cp /usr/share/ubuntu-mouse-remap/example.yaml /etc/ubuntu-mouse-remap/config.yaml
+        fi
+
+        if getent group input >/dev/null 2>&1; then
+            chown root:input /etc/ubuntu-mouse-remap
+            chmod 2775 /etc/ubuntu-mouse-remap
+            if [ -f /etc/ubuntu-mouse-remap/config.yaml ]; then
+                chown root:input /etc/ubuntu-mouse-remap/config.yaml
+                chmod 664 /etc/ubuntu-mouse-remap/config.yaml
+            fi
+        fi
+
+        if command -v udevadm >/dev/null 2>&1; then
+            udevadm control --reload-rules >/dev/null 2>&1 || true
+            udevadm trigger /dev/uinput >/dev/null 2>&1 || true
+        fi
+
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload || true
+            if [ -z "${2:-}" ]; then
+                systemctl enable mouse-remapd.service || true
+                systemctl restart mouse-remapd.service || true
+            else
+                systemctl try-restart mouse-remapd.service || true
+            fi
+        fi
+
+        if [ -e /usr/local/bin/mouse-remap ] || [ -e /usr/local/bin/mouse-remapd ] || \
+           [ -e /usr/local/lib/systemd/system/mouse-remapd.service ] || \
+           [ -e /usr/local/lib/udev/rules.d/99-ubuntu-mouse-remap.rules ]; then
+            echo "" >&2
+            echo "WARNING: Legacy manual install files in /usr/local shadow the .deb package in \$PATH and systemd:" >&2
+            for p in /usr/local/bin/mouse-remap /usr/local/bin/mouse-remapd \
+                     /usr/local/lib/systemd/system/mouse-remapd.service \
+                     /usr/local/lib/udev/rules.d/99-ubuntu-mouse-remap.rules; do
+                if [ -e "$p" ]; then
+                    echo "  - $p" >&2
+                fi
+            done
+            echo "Remove them to use the .deb binaries and service:" >&2
+            echo "  sudo rm -f /usr/local/bin/mouse-remap /usr/local/bin/mouse-remapd /usr/local/lib/systemd/system/mouse-remapd.service /usr/local/lib/udev/rules.d/99-ubuntu-mouse-remap.rules" >&2
+            echo "  sudo systemctl daemon-reload && sudo systemctl reenable --now mouse-remapd.service && sudo systemctl restart mouse-remapd.service" >&2
+            echo "" >&2
+        fi
+
+        echo "NOTE: To use the 'mouse-remap' TUI without sudo, add your user to the 'input' group:"
+        echo "  sudo usermod -aG input \"\$USER\""
+        echo "Then log out and log back in (or run 'newgrp input')."
+        ;;
+esac
+
+exit 0

@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <vector>
 
 namespace umr {
 
@@ -130,7 +131,9 @@ bool IpcServer::send_nonblocking(int fd, std::string_view data) {
             continue;
         }
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            return true;
+            // If nothing was written yet, drop the whole message cleanly; if a partial
+            // line was already written, fail so we don't corrupt protocol framing.
+            return sent == 0;
         }
         return false;
     }
@@ -170,9 +173,16 @@ void IpcServer::handle_client_read(int client_fd,
         return;
     }
 
-    auto& rx = it->second.rx_buffer;
-    size_t nl = std::string::npos;
-    while ((nl = rx.find('\n')) != std::string::npos) {
+    while (true) {
+        auto cur = clients_.find(client_fd);
+        if (cur == clients_.end()) {
+            return;
+        }
+        auto& rx = cur->second.rx_buffer;
+        size_t nl = rx.find('\n');
+        if (nl == std::string::npos) {
+            break;
+        }
         std::string line = rx.substr(0, nl);
         rx.erase(0, nl + 1);
 
@@ -221,27 +231,37 @@ bool IpcServer::has_monitoring_clients() const noexcept {
     return false;
 }
 
-void IpcServer::broadcast_capture(const ipc::CaptureEvent& ev) {
+void IpcServer::broadcast_capture(const ipc::CaptureEvent& ev,
+                                    const FdChangeCallback& on_fd_change) {
     if (!has_capturing_clients()) {
         return;
     }
     std::string line = ipc::encode_capture_event(ev);
+    std::vector<int> dead_fds;
     for (const auto& [fd, client] : clients_) {
-        if (client.capturing) {
-            send_nonblocking(fd, line);
+        if (client.capturing && !send_nonblocking(fd, line)) {
+            dead_fds.push_back(fd);
         }
+    }
+    for (int fd : dead_fds) {
+        remove_client(fd, on_fd_change);
     }
 }
 
-void IpcServer::broadcast_monitor(const ipc::MonitorEvent& ev) {
+void IpcServer::broadcast_monitor(const ipc::MonitorEvent& ev,
+                                    const FdChangeCallback& on_fd_change) {
     if (!has_monitoring_clients()) {
         return;
     }
     std::string line = ipc::encode_monitor_event(ev);
+    std::vector<int> dead_fds;
     for (const auto& [fd, client] : clients_) {
-        if (client.monitoring) {
-            send_nonblocking(fd, line);
+        if (client.monitoring && !send_nonblocking(fd, line)) {
+            dead_fds.push_back(fd);
         }
+    }
+    for (int fd : dead_fds) {
+        remove_client(fd, on_fd_change);
     }
 }
 

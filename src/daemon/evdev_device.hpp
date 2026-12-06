@@ -78,7 +78,14 @@ bool EvdevDevice::read_events(Callback&& cb) {
             cb(InputEvent{ev.type, ev.code, ev.value});
             continue;
         }
+        if (rc == -EINTR) {
+            continue;
+        }
         if (rc == -EAGAIN) {
+            if (flags == LIBEVDEV_READ_FLAG_SYNC) {
+                flags = LIBEVDEV_READ_FLAG_NORMAL;
+                continue;
+            }
             return true;
         }
         if (rc == -ENODEV) {

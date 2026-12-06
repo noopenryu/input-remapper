@@ -5,7 +5,7 @@ Wants=systemd-udevd.service
 
 [Service]
 Type=notify
-ExecStart=/usr/local/bin/mouse-remapd --config /etc/ubuntu-mouse-remap/config.yaml
+ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/mouse-remapd --config /etc/ubuntu-mouse-remap/config.yaml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2

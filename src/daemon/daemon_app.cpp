@@ -239,6 +239,14 @@ int DaemonApp::run() {
     auto ipc_cmd_cb = [this](const ipc::Command& cmd, int cfd) {
         return handle_ipc_command(cmd, cfd);
     };
+    const DeviceManager::CaptureCallback cap_cb = [this, &fd_cb](const ipc::CaptureEvent& ev) {
+        ipc_server_.broadcast_capture(ev, fd_cb);
+    };
+    const DeviceManager::MonitorCallback mon_cb = [this, &fd_cb](const ipc::MonitorEvent& ev) {
+        ipc_server_.broadcast_monitor(ev, fd_cb);
+    };
+    const DeviceManager::CaptureCallback no_cap;
+    const DeviceManager::MonitorCallback no_mon;
 
     std::array<epoll_event, 64> events{};
     while (running_) {
@@ -249,18 +257,6 @@ int DaemonApp::run() {
             }
             log_error("epoll_wait failed: {}", std::strerror(errno));
             break;
-        }
-
-        const bool capturing = ipc_server_.has_capturing_clients();
-        const bool monitoring = ipc_server_.has_monitoring_clients();
-
-        DeviceManager::CaptureCallback cap_cb;
-        if (capturing) {
-            cap_cb = [this](const ipc::CaptureEvent& ev) { ipc_server_.broadcast_capture(ev); };
-        }
-        DeviceManager::MonitorCallback mon_cb;
-        if (monitoring) {
-            mon_cb = [this](const ipc::MonitorEvent& ev) { ipc_server_.broadcast_monitor(ev); };
         }
 
         for (int i = 0; i < nfds; ++i) {
@@ -274,7 +270,12 @@ int DaemonApp::run() {
             } else if (ipc_server_.is_client_fd(fd)) {
                 ipc_server_.handle_client_read(fd, ipc_cmd_cb, fd_cb);
             } else {
-                device_manager_.process_fd(fd, cap_cb, mon_cb, fd_cb);
+                const bool capturing = ipc_server_.has_capturing_clients();
+                const bool monitoring = ipc_server_.has_monitoring_clients();
+                device_manager_.process_fd(fd,
+                                           capturing ? cap_cb : no_cap,
+                                           monitoring ? mon_cb : no_mon,
+                                           fd_cb);
             }
         }
     }

@@ -160,114 +160,130 @@ std::expected<AppConfig, std::string> load_config_from_string(std::string_view y
     }
 
     AppConfig cfg;
-    if (root["version"]) {
-        try {
-            cfg.version = root["version"].as<int>();
-        } catch (const YAML::Exception& e) {
-            return std::unexpected(std::format("Invalid 'version': {}", e.what()));
-        }
-    }
-
-    if (const auto settings = root["settings"]; settings) {
-        if (!settings.IsMap()) {
-            return std::unexpected("'settings' must be a mapping");
-        }
-        if (settings["grab_timeout_ms"]) {
+    try {
+        if (root["version"]) {
             try {
-                cfg.grab_timeout_ms = settings["grab_timeout_ms"].as<uint32_t>();
+                cfg.version = root["version"].as<int>();
             } catch (const YAML::Exception& e) {
-                return std::unexpected(std::format("Invalid 'grab_timeout_ms': {}", e.what()));
+                return std::unexpected(std::format("Invalid 'version': {}", e.what()));
             }
         }
-        if (settings["wayland_only"]) {
-            try {
-                cfg.wayland_only = settings["wayland_only"].as<bool>();
-            } catch (const YAML::Exception& e) {
-                return std::unexpected(std::format("Invalid 'wayland_only': {}", e.what()));
-            }
-        }
-    }
 
-    if (const auto devices_node = root["devices"]; devices_node) {
-        if (!devices_node.IsSequence()) {
-            return std::unexpected("'devices' must be a sequence");
-        }
-        for (size_t di = 0; di < devices_node.size(); ++di) {
-            const auto& dev_node = devices_node[di];
-            if (!dev_node.IsMap()) {
-                return std::unexpected(std::format("devices[{}] must be a mapping", di));
+        if (const auto settings = root["settings"]; settings) {
+            if (!settings.IsMap()) {
+                return std::unexpected("'settings' must be a mapping");
             }
-            DeviceProfile profile;
-            if (dev_node["name"]) {
-                profile.name = dev_node["name"].as<std::string>();
-            }
-            if (dev_node["vendor_id"]) {
-                auto vid = parse_hex_or_dec_u16(dev_node["vendor_id"], "vendor_id");
-                if (!vid) {
-                    return std::unexpected(vid.error());
-                }
-                profile.vendor_id = *vid;
-            }
-            if (dev_node["product_id"]) {
-                auto pid = parse_hex_or_dec_u16(dev_node["product_id"], "product_id");
-                if (!pid) {
-                    return std::unexpected(pid.error());
-                }
-                profile.product_id = *pid;
-            }
-            if (dev_node["enabled"]) {
+            if (settings["grab_timeout_ms"]) {
                 try {
-                    profile.enabled = dev_node["enabled"].as<bool>();
+                    cfg.grab_timeout_ms = settings["grab_timeout_ms"].as<uint32_t>();
                 } catch (const YAML::Exception& e) {
-                    return std::unexpected(
-                        std::format("Invalid 'enabled' in device '{}': {}", profile.name, e.what()));
+                    return std::unexpected(std::format("Invalid 'grab_timeout_ms': {}", e.what()));
                 }
             }
-            if (const auto mappings_node = dev_node["mappings"]; mappings_node) {
-                if (!mappings_node.IsSequence()) {
-                    return std::unexpected(
-                        std::format("'mappings' in device '{}' must be a sequence", profile.name));
-                }
-                for (size_t mi = 0; mi < mappings_node.size(); ++mi) {
-                    const auto& map_node = mappings_node[mi];
-                    if (!map_node.IsMap()) {
-                        return std::unexpected(
-                            std::format("Mapping #{} in device '{}' must be a mapping", mi, profile.name));
-                    }
-                    MappingRule rule;
-                    auto from = parse_key_list_node(map_node["from"], "from");
-                    if (!from) {
-                        return std::unexpected(from.error());
-                    }
-                    rule.from = std::move(*from);
-
-                    auto to = parse_key_list_node(map_node["to"], "to");
-                    if (!to) {
-                        return std::unexpected(to.error());
-                    }
-                    rule.to = std::move(*to);
-
-                    if (map_node["mode"]) {
-                        auto mode_str = to_lower(map_node["mode"].as<std::string>());
-                        if (mode_str == "hold") {
-                            rule.mode = TriggerMode::Hold;
-                        } else if (mode_str == "tap") {
-                            rule.mode = TriggerMode::Tap;
-                        } else {
-                            return std::unexpected(std::format(
-                                "Invalid mode '{}' in device '{}' (expected 'hold' or 'tap')",
-                                mode_str, profile.name));
-                        }
-                    }
-
-                    if (map_node["description"]) {
-                        rule.description = map_node["description"].as<std::string>();
-                    }
-                    profile.mappings.push_back(std::move(rule));
+            if (settings["wayland_only"]) {
+                try {
+                    cfg.wayland_only = settings["wayland_only"].as<bool>();
+                } catch (const YAML::Exception& e) {
+                    return std::unexpected(std::format("Invalid 'wayland_only': {}", e.what()));
                 }
             }
-            cfg.devices.push_back(std::move(profile));
         }
+
+        if (const auto devices_node = root["devices"]; devices_node) {
+            if (!devices_node.IsSequence()) {
+                return std::unexpected("'devices' must be a sequence");
+            }
+            for (size_t di = 0; di < devices_node.size(); ++di) {
+                const auto& dev_node = devices_node[di];
+                if (!dev_node.IsMap()) {
+                    return std::unexpected(std::format("devices[{}] must be a mapping", di));
+                }
+                DeviceProfile profile;
+                if (const auto name_node = dev_node["name"]; name_node && !name_node.IsNull()) {
+                    if (!name_node.IsScalar()) {
+                        return std::unexpected(
+                            std::format("Field 'name' in devices[{}] must be a string", di));
+                    }
+                    profile.name = name_node.as<std::string>();
+                }
+                if (dev_node["vendor_id"]) {
+                    auto vid = parse_hex_or_dec_u16(dev_node["vendor_id"], "vendor_id");
+                    if (!vid) {
+                        return std::unexpected(vid.error());
+                    }
+                    profile.vendor_id = *vid;
+                }
+                if (dev_node["product_id"]) {
+                    auto pid = parse_hex_or_dec_u16(dev_node["product_id"], "product_id");
+                    if (!pid) {
+                        return std::unexpected(pid.error());
+                    }
+                    profile.product_id = *pid;
+                }
+                if (dev_node["enabled"]) {
+                    try {
+                        profile.enabled = dev_node["enabled"].as<bool>();
+                    } catch (const YAML::Exception& e) {
+                        return std::unexpected(
+                            std::format("Invalid 'enabled' in device '{}': {}", profile.name, e.what()));
+                    }
+                }
+                if (const auto mappings_node = dev_node["mappings"]; mappings_node) {
+                    if (!mappings_node.IsSequence()) {
+                        return std::unexpected(
+                            std::format("'mappings' in device '{}' must be a sequence", profile.name));
+                    }
+                    for (size_t mi = 0; mi < mappings_node.size(); ++mi) {
+                        const auto& map_node = mappings_node[mi];
+                        if (!map_node.IsMap()) {
+                            return std::unexpected(
+                                std::format("Mapping #{} in device '{}' must be a mapping", mi, profile.name));
+                        }
+                        MappingRule rule;
+                        auto from = parse_key_list_node(map_node["from"], "from");
+                        if (!from) {
+                            return std::unexpected(from.error());
+                        }
+                        rule.from = std::move(*from);
+
+                        auto to = parse_key_list_node(map_node["to"], "to");
+                        if (!to) {
+                            return std::unexpected(to.error());
+                        }
+                        rule.to = std::move(*to);
+
+                        if (const auto mode_node = map_node["mode"]; mode_node && !mode_node.IsNull()) {
+                            if (!mode_node.IsScalar()) {
+                                return std::unexpected(
+                                    std::format("Field 'mode' in device '{}' must be a string", profile.name));
+                            }
+                            auto mode_str = to_lower(mode_node.as<std::string>());
+                            if (mode_str == "hold") {
+                                rule.mode = TriggerMode::Hold;
+                            } else if (mode_str == "tap") {
+                                rule.mode = TriggerMode::Tap;
+                            } else {
+                                return std::unexpected(std::format(
+                                    "Invalid mode '{}' in device '{}' (expected 'hold' or 'tap')",
+                                    mode_str, profile.name));
+                            }
+                        }
+
+                        if (const auto desc_node = map_node["description"]; desc_node && !desc_node.IsNull()) {
+                            if (!desc_node.IsScalar()) {
+                                return std::unexpected(std::format(
+                                    "Field 'description' in device '{}' must be a string", profile.name));
+                            }
+                            rule.description = desc_node.as<std::string>();
+                        }
+                        profile.mappings.push_back(std::move(rule));
+                    }
+                }
+                cfg.devices.push_back(std::move(profile));
+            }
+        }
+    } catch (const YAML::Exception& e) {
+        return std::unexpected(std::format("YAML error: {}", e.what()));
     }
 
     if (auto valid = validate_config(cfg); !valid) {

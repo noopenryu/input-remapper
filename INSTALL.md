@@ -1,6 +1,85 @@
 # Installation Guide (Ubuntu 26.04+ / Wayland)
 
-## 1. Install Dependencies
+## Option 1: Install via `.deb` Package (Recommended)
+
+### Install a Pre-built `.deb`
+
+> **Note:** If you previously installed manually from source into `/usr/local`, run the commands in [Uninstalling (Manual Install)](#uninstalling-manual-install) first so `/usr/local/bin/*` and `/usr/local/lib/systemd/system/mouse-remapd.service` do not shadow the `.deb` package.
+
+```bash
+sudo apt install ./ubuntu-mouse-remap_0.1.0-1_amd64.deb
+sudo usermod -aG input "$USER"
+```
+
+The package automatically:
+- Installs binaries to `/usr/bin/mouse-remapd` and `/usr/bin/mouse-remap`
+- Installs the systemd service (`/usr/lib/systemd/system/mouse-remapd.service`) and udev rule (`/usr/lib/udev/rules.d/99-ubuntu-mouse-remap.rules`)
+- Creates `/etc/ubuntu-mouse-remap/config.yaml` from `/usr/share/ubuntu-mouse-remap/example.yaml` (if not already present) with `root:input` permissions (`2775`/`664`) so your user can save edits from the TUI without `sudo`
+- Reloads udev rules and enables/starts `mouse-remapd.service`
+
+Log out and log back in (or run `newgrp input` in your current shell) so your session picks up the `input` group, then verify:
+
+```bash
+systemctl status mouse-remapd
+mouse-remap status
+mouse-remap devices
+mouse-remap
+```
+
+### Build the `.deb` Package from Source
+
+1. Install build and packaging dependencies:
+
+```bash
+sudo apt-get update && sudo apt-get install -y \
+  build-essential cmake ninja-build pkg-config dpkg-dev \
+  libevdev-dev libudev-dev libyaml-cpp-dev libftxui-dev libsystemd-dev catch2
+```
+
+2. Run the build script (compiles Release binaries, runs tests, and outputs the `.deb` to `dist/`):
+
+```bash
+./scripts/build-deb.sh
+```
+
+Optional flags:
+- `--clean` — clean `build/deb` before configuring
+- `--revision <N>` — set Debian package revision (default: `1`)
+- `--output-dir <dir>` — write `.deb` to a custom directory (default: `dist`)
+- `--skip-tests` — skip running `ctest` before packaging
+
+3. Install the generated package and add your user to `input`:
+
+```bash
+sudo apt install ./dist/ubuntu-mouse-remap_*.deb
+sudo usermod -aG input "$USER"
+```
+
+### Updating & Uninstalling (`.deb`)
+
+To upgrade to a newer `.deb`:
+
+```bash
+sudo apt install ./dist/ubuntu-mouse-remap_*.deb
+```
+
+To uninstall while keeping `/etc/ubuntu-mouse-remap/config.yaml`:
+
+```bash
+sudo apt remove ubuntu-mouse-remap
+```
+
+To completely purge the package and remove `/etc/ubuntu-mouse-remap`:
+
+```bash
+sudo apt purge ubuntu-mouse-remap
+```
+
+---
+
+## Option 2: Build & Install Manually from Source
+
+### 1. Install Dependencies
 
 ```bash
 sudo apt-get update && sudo apt-get install -y \
@@ -8,7 +87,7 @@ sudo apt-get update && sudo apt-get install -y \
   libevdev-dev libudev-dev libyaml-cpp-dev libftxui-dev libsystemd-dev catch2
 ```
 
-## 2. Build and Run Tests
+### 2. Build and Run Tests
 
 ```bash
 cmake --preset release
@@ -16,7 +95,7 @@ cmake --build --preset release
 ctest --preset release --output-on-failure
 ```
 
-## 3. Install Binaries, udev Rule, and systemd Service
+### 3. Install Binaries, udev Rule, and systemd Service
 
 ```bash
 sudo cmake --install build/release --prefix /usr/local
@@ -29,7 +108,7 @@ This installs:
 - `/usr/local/lib/udev/rules.d/99-ubuntu-mouse-remap.rules`
 - `/usr/local/share/ubuntu-mouse-remap/example.yaml`
 
-## 4. Create the Configuration File
+### 4. Create the Configuration File
 
 Set group ownership to `input` so your unprivileged user can edit and save mappings from the `mouse-remap` TUI without `sudo`:
 
@@ -41,7 +120,7 @@ sudo chmod 2775 /etc/ubuntu-mouse-remap
 sudo chmod 664 /etc/ubuntu-mouse-remap/config.yaml
 ```
 
-## 5. Grant User Access via `input` Group & Reload udev
+### 5. Grant User Access via `input` Group & Reload udev
 
 ```bash
 sudo usermod -aG input "$USER"
@@ -50,14 +129,14 @@ sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
 
 Log out and log back in (or run `newgrp input` in your current shell) so your session picks up the `input` group.
 
-## 6. Enable and Start the Daemon
+### 6. Enable and Start the Daemon
 
 ```bash
 sudo systemctl daemon-reload
 sudo systemctl enable --now mouse-remapd
 ```
 
-## 7. Verify & Launch the TUI
+### 7. Verify & Launch the TUI
 
 ```bash
 systemctl status mouse-remapd
@@ -66,7 +145,7 @@ mouse-remap devices
 mouse-remap
 ```
 
-## Updating
+### Updating (Manual Install)
 
 After pulling new changes:
 
@@ -77,7 +156,7 @@ sudo cmake --install build/release --prefix /usr/local
 sudo systemctl restart mouse-remapd
 ```
 
-## Uninstalling
+### Uninstalling (Manual Install)
 
 ```bash
 sudo systemctl disable --now mouse-remapd

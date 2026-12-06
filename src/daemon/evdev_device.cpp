@@ -144,11 +144,17 @@ std::expected<void, std::string> EvdevDevice::grab_safe(uint32_t timeout_ms) {
         return {};
     }
 
+    if (!read_events([](const InputEvent&) {})) {
+        return std::unexpected(std::format("Device '{}' disconnected before grab", path_));
+    }
+
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     while (any_key_pressed() && std::chrono::steady_clock::now() < deadline) {
         pollfd pfd{fd_, POLLIN, 0};
         ::poll(&pfd, 1, 20);
-        read_events([](const InputEvent&) {});
+        if (!read_events([](const InputEvent&) {})) {
+            return std::unexpected(std::format("Device '{}' disconnected during grab wait", path_));
+        }
     }
 
     int rc = libevdev_grab(dev_, LIBEVDEV_GRAB);
