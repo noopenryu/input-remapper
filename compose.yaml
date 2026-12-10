@@ -1,6 +1,6 @@
 # Docker Compose definition for *isolated* build/test of ubuntu-mouse-remap.
 #
-# Every line below is part of the isolation contract (docs/DOCKER_TESTING.md).
+# Every line below is part of the isolation contract (docs/development.md).
 # What is deliberately ABSENT, and must stay absent:
 #   * no `privileged: true`
 #   * no `devices:` (no /dev/input, no /dev/uinput)

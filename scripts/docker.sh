@@ -2,7 +2,7 @@
 # Host-side thin launcher. This is the ONLY part that runs on the host,
 # and all it does is invoke `docker compose run`. No cmake/ctest/apt/
 # systemctl writes happen here: build, test, packaging and verification
-# all happen inside the container (see docs/DOCKER_TESTING.md).
+# all happen inside the container (see docs/development.md).
 #
 # Around the run it takes a read-only snapshot of the host service
 # state (MainPID, socket/config/device inodes+mtimes) and compares it
