@@ -26,11 +26,19 @@ sudo apt-get update && sudo apt-get install -y \
 
 ## Build & Test
 
+All build/test/verify work runs **inside Docker** (no network,
+devices, or host daemon socket are accessible from the test
+container, and the host `build/` tree is never touched). See
+[docs/DOCKER_TESTING.md](docs/DOCKER_TESTING.md) for the full
+isolation contract.
+
 ```bash
-cmake --preset release
-cmake --build --preset release
-ctest --preset release --output-on-failure
+./scripts/docker.sh test     # build + Catch2 tests in Docker
+./scripts/docker.sh verify   # test + smoke + .deb build/verify in Docker
+./scripts/docker.sh deb      # additionally export the .deb to dist/
 ```
+
+Or directly: `docker compose run --rm umr test release`.
 
 ## Installation (Systemd + udev)
 
