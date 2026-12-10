@@ -64,6 +64,7 @@ struct MappingDraftValidation {
 struct DeviceDraftValidation {
     bool valid{false};
     std::string error;
+    std::string name;
     std::optional<uint16_t> vendor_id;
     std::optional<uint16_t> product_id;
 };
@@ -94,8 +95,6 @@ public:
     [[nodiscard]] std::string next_undo_label() const;
     [[nodiscard]] std::string next_redo_label() const;
 
-    [[nodiscard]] int& selected_device_ref() noexcept { return selected_device_; }
-    [[nodiscard]] int& selected_mapping_ref() noexcept { return selected_mapping_; }
     [[nodiscard]] int selected_device() const noexcept { return selected_device_; }
     [[nodiscard]] int selected_mapping() const noexcept { return selected_mapping_; }
 
