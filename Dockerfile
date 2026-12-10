@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 # Test/build image for ubuntu-mouse-remap.
 #
-# Isolation contract (see docs/DOCKER_TESTING.md):
+# Isolation contract (see docs/development.md):
 #   * Dependencies are baked into the image at build time (apt layer).
 #     Running the tests needs no network: compose uses `network_mode: none`.
 #   * Nothing in this image talks to the host's mouse-remapd, systemd,
