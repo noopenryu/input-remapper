@@ -1,0 +1,12 @@
+# Keep host build products and caches out of the image/context entirely.
+# In particular a host CMakeCache.txt embeds absolute host paths and
+# must never be reused inside the container.
+.git/
+.cache/
+build/
+dist/
+*.deb
+compile_commands.json
+CMakeCache.txt
+CMakeFiles/
+Testing/

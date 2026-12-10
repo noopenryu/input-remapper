@@ -1,0 +1,56 @@
+# Docker Compose definition for *isolated* build/test of ubuntu-mouse-remap.
+#
+# Every line below is part of the isolation contract (docs/DOCKER_TESTING.md).
+# What is deliberately ABSENT, and must stay absent:
+#   * no `privileged: true`
+#   * no `devices:` (no /dev/input, no /dev/uinput)
+#   * no `network_mode: host` / `pid: host` / `ipc: host`
+#   * no bind mounts of /run, /etc/ubuntu-mouse-remap, /dev, docker.sock,
+#     or the host systemd/run directories
+#   * no host build/ directory: the source is mounted READ-ONLY and the
+#     whole /src/build tree is shadowed by a named Docker volume, so a
+#     host CMakeCache can never be reused and the host build/ tree is
+#     never written.
+#
+# The host's running mouse-remapd (systemd service, socket
+# /run/ubuntu-mouse-remap/daemon.sock) is therefore unreachable from here:
+# network_mode is `none`, and the container has its own /dev and /run.
+
+services:
+  umr:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BUILDER_UID: "${UMR_UID:-1000}"
+        BUILDER_GID: "${UMR_GID:-1000}"
+    image: ubuntu-mouse-remap:26.04-test
+    pull_policy: build
+
+    # Run as the host user's ids (inside the container only) so exported
+    # artifacts in the build volume / .deb are never host-root-owned.
+    user: "${UMR_UID:-1000}:${UMR_GID:-1000}"
+
+    network_mode: none
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+    tmpfs:
+      - /tmp
+
+    environment:
+      HOME: /tmp
+      TMPDIR: /tmp
+
+    volumes:
+      # Source: read-only. Host tree cannot be modified by a test run.
+      - ./:/src:ro
+      # Build tree: named volume shadows host build/ entirely.
+      - umr_build:/src/build
+
+volumes:
+  umr_build:
+    name: ubuntu-mouse-remap-build
