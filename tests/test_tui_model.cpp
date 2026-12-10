@@ -220,6 +220,15 @@ TEST_CASE("Live device and settings draft validators", "[tui][val]") {
     REQUIRE(hex_ok.valid);
     REQUIRE(hex_ok.vendor_id == 0x046d);
     REQUIRE(hex_ok.product_id == 45108);
+    REQUIRE(hex_ok.name.empty());
+
+    // Trimmed name is returned for storage (raw form text must not be persisted).
+    auto padded = umr::validate_device_draft("  Mouse  ", "0x046d", "");
+    REQUIRE(padded.valid);
+    REQUIRE(padded.name == "Mouse");
+    auto spaces_only = umr::validate_device_draft("   ", "0x046d", "");
+    REQUIRE(spaces_only.valid);
+    REQUIRE(spaces_only.name.empty());
 
     REQUIRE_FALSE(umr::validate_settings_draft("").has_value());
     REQUIRE_FALSE(umr::validate_settings_draft("-5").has_value());
@@ -270,6 +279,90 @@ TEST_CASE("Hardware status and profile matching mirror daemon match_profile sema
 
     REQUIRE(umr::profile_covers_device(cfg, hw_mouse) == "Logitech MX Master");
     REQUIRE(umr::profile_covers_device(cfg, hw_kbd) == "Keychron");
+}
+
+TEST_CASE("TuiModel trims device names and rejects duplicate profiles", "[tui][model]") {
+    umr::TuiModel model(make_sample_config());
+
+    umr::DeviceProfile pad;
+    pad.name = "  Trackball  ";
+    pad.vendor_id = 0x1234;
+    REQUIRE(model.add_device(pad).has_value());
+    REQUIRE(model.config().devices.back().name == "Trackball");
+
+    // Exact duplicate (name compared case-insensitively) is rejected without
+    // touching undo history.
+    const size_t depth_before = model.undo_depth();
+    umr::DeviceProfile dup;
+    dup.name = "logitech mx master";
+    dup.vendor_id = 0x046d;
+    dup.product_id = 0xb034;
+    REQUIRE_FALSE(model.add_device(dup).has_value());
+    REQUIRE(model.undo_depth() == depth_before);
+
+    // Editing a profile into collision with another profile is rejected.
+    auto collide = model.config().devices[1];
+    collide.name = "LOGITECH MX MASTER";
+    collide.vendor_id = 0x046d;
+    collide.product_id = 0xb034;
+    REQUIRE_FALSE(model.update_device(1, collide).has_value());
+
+    // Editing a profile while keeping its own identity (with padded name) works.
+    auto self = model.config().devices[1];
+    self.name = "  Keychron  ";
+    self.enabled = true;
+    REQUIRE(model.update_device(1, self).has_value());
+    REQUIRE(model.config().devices[1].name == "Keychron");
+    REQUIRE(model.config().devices[1].enabled);
+
+    // Simulate the TUI commit sequence: the UI-owned index changes first, then
+    // the model commit must reset the mapping selection on a device switch.
+    model.set_selected_device(0);
+    model.set_selected_mapping(1);
+    REQUIRE(model.selected_mapping() == 1);
+    int ui_selected_device = 1;
+    model.set_selected_device(ui_selected_device);
+    REQUIRE(model.selected_device() == 1);
+    REQUIRE(model.selected_mapping() == 0);
+}
+
+TEST_CASE("TuiModel compute_diff only pairs by name when it is unique", "[tui][diff]") {
+    {
+        umr::AppConfig cfg;
+        umr::DeviceProfile dev;
+        dev.name = "Mouse";
+        dev.vendor_id = 1;
+        cfg.devices.push_back(dev);
+        umr::TuiModel model(cfg);
+        auto upd = model.config().devices[0];
+        upd.vendor_id = 2;
+        REQUIRE(model.update_device(0, upd).has_value());
+        auto diff = model.compute_diff();
+        REQUIRE(diff.modified == 1);
+        REQUIRE(diff.added == 0);
+        REQUIRE(diff.removed == 0);
+    }
+    {
+        umr::AppConfig cfg;
+        for (uint16_t vid : {uint16_t{1}, uint16_t{2}}) {
+            umr::DeviceProfile dev;
+            dev.name = "Mouse";
+            dev.vendor_id = vid;
+            cfg.devices.push_back(dev);
+        }
+        umr::TuiModel model(cfg);
+        REQUIRE(model.delete_device(0).has_value());
+        for (uint16_t vid : {uint16_t{3}, uint16_t{4}}) {
+            umr::DeviceProfile dev;
+            dev.name = "Mouse";
+            dev.vendor_id = vid;
+            REQUIRE(model.add_device(dev).has_value());
+        }
+        auto diff = model.compute_diff();
+        REQUIRE(diff.added == 2);
+        REQUIRE(diff.removed == 1);
+        REQUIRE(diff.modified == 0);
+    }
 }
 
 TEST_CASE("All common mapping presets parse cleanly and pass validate_config", "[tui][presets]") {

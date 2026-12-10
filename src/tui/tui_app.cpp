@@ -12,6 +12,7 @@
 #include <deque>
 #include <filesystem>
 #include <format>
+#include <functional>
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/event.hpp>
 #include <ftxui/component/screen_interactive.hpp>
@@ -74,6 +75,13 @@ struct TuiUiState {
     ipc::DaemonStatus daemon_status;
     std::vector<ipc::DeviceInfo> detected_devices;
 
+    // UI-owned selection indices bound to the pane menus; committed into the
+    // model (TuiModel::set_selected_*) at defined points so device-change
+    // detection in the model actually fires (menu mutation alone bypassed it).
+    int selected_device_ui{0};
+    int selected_mapping_ui{0};
+    bool daemon_reload_pending{false};
+
     std::vector<std::string> device_labels;
     std::vector<std::string> mapping_labels;
     std::vector<std::string> detected_labels;
@@ -113,6 +121,7 @@ struct TuiUiState {
     std::string dev_form_error;
 
     // Confirm Modal
+    ModalKind confirm_return_to{ModalKind::None};
     ConfirmAction confirm_action{ConfirmAction::DeleteMapping};
     std::string confirm_title;
     std::vector<std::string> confirm_lines;
@@ -433,22 +442,36 @@ int run_tui(const TuiOptions& opts) {
         rebuild_device_labels(st);
         rebuild_mapping_labels(st);
         rebuild_detected_labels(st);
+        st.selected_device_ui = st.model.selected_device();
+        st.selected_mapping_ui = st.model.selected_mapping();
     };
 
     // Main two-pane lists ONLY (no inline action buttons in arrow-key tree)
     int main_pane_focus_idx = 0;
-    auto dev_menu_opt = make_pane_menu_option(
-        st.active_pane, ActivePane::Devices, [&] {
-            st.model.set_selected_device(st.model.selected_device());
-            rebuild_mapping_labels(st);
-        });
+
+    // Commit UI-owned indices into the model. Because the menus no longer bind
+    // to the model's fields, set_selected_device() sees the real transition
+    // and resets the mapping selection on a device change.
+    auto commit_device_selection = [&] {
+        st.model.set_selected_device(st.selected_device_ui);
+        st.selected_device_ui = st.model.selected_device();
+        rebuild_mapping_labels(st);
+        st.selected_mapping_ui = st.model.selected_mapping();
+    };
+    auto commit_mapping_selection = [&] {
+        st.model.set_selected_mapping(st.selected_mapping_ui);
+        st.selected_mapping_ui = st.model.selected_mapping();
+    };
+
+    auto dev_menu_opt = make_pane_menu_option(st.active_pane, ActivePane::Devices,
+                                              [&] { commit_device_selection(); });
     dev_menu_opt.entries = &st.device_labels;
-    dev_menu_opt.selected = &st.model.selected_device_ref();
+    dev_menu_opt.selected = &st.selected_device_ui;
     auto device_menu = Menu(std::move(dev_menu_opt));
 
     auto map_menu_opt = make_pane_menu_option(st.active_pane, ActivePane::Mappings);
     map_menu_opt.entries = &st.mapping_labels;
-    map_menu_opt.selected = &st.model.selected_mapping_ref();
+    map_menu_opt.selected = &st.selected_mapping_ui;
     auto mapping_menu = Menu(std::move(map_menu_opt));
 
     auto main_container =
@@ -688,7 +711,7 @@ int run_tui(const TuiOptions& opts) {
                 return;
             }
             DeviceProfile prof;
-            prof.name = st.dev_form_name;
+            prof.name = val.name;
             prof.vendor_id = val.vendor_id;
             prof.product_id = val.product_id;
             prof.enabled = true;
@@ -738,7 +761,7 @@ int run_tui(const TuiOptions& opts) {
                 return;
             }
             DeviceProfile updated = st.model.config().devices[st.edit_device_index];
-            updated.name = st.dev_form_name;
+            updated.name = val.name;
             updated.vendor_id = val.vendor_id;
             updated.product_id = val.product_id;
             updated.enabled = st.dev_form_enabled;
@@ -774,16 +797,23 @@ int run_tui(const TuiOptions& opts) {
         st.model.mark_saved();
         if (st.daemon_connected) {
             if (auto rel = client.reload(st.config_path); !rel) {
+                // File is saved (model is clean vs disk) but the daemon is
+                // still running the old config; track that divergence apart
+                // from is_dirty() so it stays visible after the modal closes.
+                st.daemon_reload_pending = true;
                 st.save_modal_error =
                     std::format("File saved, but daemon reload failed: {}", rel.error());
                 set_status(st, StatusTone::Warning, st.save_modal_error);
                 sync_labels();
                 return false;
             }
+            st.daemon_reload_pending = false;
             refresh_daemon_state(st, client);
             sync_labels();
             set_status(st, StatusTone::Success, "Saved config and reloaded daemon");
         } else {
+            // No daemon to be stale; it will load this file when it starts.
+            st.daemon_reload_pending = false;
             sync_labels();
             set_status(st, StatusTone::Success,
                        std::format("Saved '{}' (daemon offline)", st.config_path));
@@ -793,8 +823,19 @@ int run_tui(const TuiOptions& opts) {
     };
 
     // --- Confirm Modal controls (Cancel ALWAYS index 0 & default focused) ---
-    auto btn_confirm_cancel = Button("Cancel [Esc]", [&] { set_modal(ModalKind::None); },
-                                     make_button_option(BtnTone::Secondary));
+    // Assigned after the Save/Settings controls exist so cancelling a confirm
+    // opened from those modals can return focus to them (see below).
+    std::function<void()> confirm_cancel_action;
+    auto btn_confirm_cancel = Button(
+        "Cancel [Esc]",
+        [&] {
+            if (confirm_cancel_action) {
+                confirm_cancel_action();
+            } else {
+                set_modal(ModalKind::None);
+            }
+        },
+        make_button_option(BtnTone::Secondary));
 
     ButtonOption confirm_ok_opt = ButtonOption::Simple();
     confirm_ok_opt.transform = [&](const EntryState& s) {
@@ -809,6 +850,7 @@ int run_tui(const TuiOptions& opts) {
     auto btn_confirm_ok = Button(
         "Confirm",
         [&] {
+            st.confirm_return_to = ModalKind::None;
             switch (st.confirm_action) {
                 case ConfirmAction::DeleteMapping: {
                     size_t dev_idx = static_cast<size_t>(st.model.selected_device());
@@ -872,7 +914,7 @@ int run_tui(const TuiOptions& opts) {
     auto confirm_container =
         Container::Horizontal({btn_confirm_cancel, btn_confirm_ok}, &st.confirm_btn_idx);
 
-    auto open_confirm = [&](ConfirmAction action) {
+    auto open_confirm = [&](ConfirmAction action, ModalKind return_to = ModalKind::None) {
         st.confirm_action = action;
         st.confirm_lines.clear();
         switch (action) {
@@ -950,6 +992,7 @@ int run_tui(const TuiOptions& opts) {
             }
         }
         st.confirm_btn_idx = 0;  // Always default to Cancel!
+        st.confirm_return_to = return_to;
         set_modal(ModalKind::Confirm);
         btn_confirm_cancel->TakeFocus();
     };
@@ -965,7 +1008,7 @@ int run_tui(const TuiOptions& opts) {
         make_button_option(BtnTone::Primary));
     auto btn_save_revert = Button(
         "Revert All...",
-        [&] { open_confirm(ConfirmAction::RevertChanges); },
+        [&] { open_confirm(ConfirmAction::RevertChanges, ModalKind::SavePreview); },
         make_button_option(BtnTone::Danger));
     auto btn_save_cancel = Button("Cancel [Esc]", [&] { set_modal(ModalKind::None); },
                                   make_button_option(BtnTone::Secondary));
@@ -1013,7 +1056,7 @@ int run_tui(const TuiOptions& opts) {
         make_button_option(BtnTone::Primary));
     auto btn_settings_revert = Button(
         "Revert Unsaved...",
-        [&] { open_confirm(ConfirmAction::RevertChanges); },
+        [&] { open_confirm(ConfirmAction::RevertChanges, ModalKind::Settings); },
         make_button_option(BtnTone::Danger));
     auto btn_settings_cancel = Button("Cancel [Esc]", [&] { set_modal(ModalKind::None); },
                                       make_button_option(BtnTone::Secondary));
@@ -1022,6 +1065,17 @@ int run_tui(const TuiOptions& opts) {
         chk_wayland_only,
         Container::Horizontal({btn_settings_save, btn_settings_revert, btn_settings_cancel}),
     });
+
+    confirm_cancel_action = [&] {
+        ModalKind dest = st.confirm_return_to;
+        st.confirm_return_to = ModalKind::None;
+        set_modal(dest);
+        if (dest == ModalKind::Settings) {
+            input_grab_timeout->TakeFocus();
+        } else if (dest == ModalKind::SavePreview) {
+            btn_save_confirm->TakeFocus();
+        }
+    };
 
     // --- Monitor Modal controls ---
     auto btn_mon_freeze = Button(
@@ -1218,12 +1272,14 @@ int run_tui(const TuiOptions& opts) {
         },
         &active_modal_idx);
 
-    int last_selected_dev = st.model.selected_device();
-
     auto renderer = Renderer(root_container, [&] {
-        if (st.model.selected_device() != last_selected_dev) {
-            last_selected_dev = st.model.selected_device();
-            rebuild_mapping_labels(st);
+        // Defensive commit backstop: if a menu changed a UI index through the
+        // container rather than our CatchEvent handlers, commit it here so the
+        // model never lags the rendered selection.
+        if (st.selected_device_ui != st.model.selected_device()) {
+            commit_device_selection();
+        } else if (st.selected_mapping_ui != st.model.selected_mapping()) {
+            commit_mapping_selection();
         }
 
         active_modal_idx = modal_to_tab_index(st.modal);
@@ -1241,11 +1297,15 @@ int run_tui(const TuiOptions& opts) {
         }
 
         const auto diff_summary = st.model.is_dirty() ? st.model.compute_diff() : ConfigDiff{};
-        Element dirty_badge =
-            st.model.is_dirty()
-                ? text(std::format(" [● {} unsaved] ", diff_summary.total())) |
-                      color(Color::Yellow) | bold
-                : text(" [✓ Saved] ") | color(Color::Green);
+        Element dirty_badge;
+        if (st.daemon_reload_pending) {
+            dirty_badge = text(" [⚠ reload failed] ") | color(Color::Yellow) | bold;
+        } else if (st.model.is_dirty()) {
+            dirty_badge = text(std::format(" [● {} unsaved] ", diff_summary.total())) |
+                          color(Color::Yellow) | bold;
+        } else {
+            dirty_badge = text(" [✓ Saved] ") | color(Color::Green);
+        }
 
         auto header = hbox({
             text(" ubuntu-mouse-remap ") | bold | color(Color::Cyan),
@@ -1642,6 +1702,11 @@ int run_tui(const TuiOptions& opts) {
                              : " Daemon: Offline (will write YAML atomically to disk only)") |
                         dim,
                     text(" " + summary) | bold,
+                    st.daemon_reload_pending
+                        ? (text(" ⚠ File already saved, but the daemon is running stale "
+                                "config — Save & Apply will retry the reload") |
+                           color(Color::Yellow) | bold)
+                        : text(""),
                     separator(),
                     vbox(std::move(diff_rows)) | vscroll_indicator | yframe |
                         size(HEIGHT, LESS_THAN, 12),
@@ -1668,6 +1733,11 @@ int run_tui(const TuiOptions& opts) {
                                      diff.added, diff.modified, diff.removed)) |
                         bold,
                     text(" Choose whether to save before exiting, or cancel to keep editing."),
+                    (st.daemon_reload_pending && !st.model.is_dirty())
+                        ? (text(" ⚠ Disk file is saved, but the daemon reload previously "
+                                "failed and it is still running stale config.") |
+                           color(Color::Yellow) | bold)
+                        : text(""),
                     st.save_modal_error.empty()
                         ? text("")
                         : (text(" ✗ " + st.save_modal_error) | color(Color::Red) | bold),
@@ -1809,7 +1879,8 @@ int run_tui(const TuiOptions& opts) {
             if (ev == Event::Special("\x03")) {
                 stop_capture();
                 stop_monitor();
-                if (st.model.is_dirty() && st.modal != ModalKind::UnsavedQuit) {
+                if ((st.model.is_dirty() || st.daemon_reload_pending) &&
+                    st.modal != ModalKind::UnsavedQuit) {
                     open_unsaved_quit();
                 } else {
                     request_exit();
@@ -1817,7 +1888,9 @@ int run_tui(const TuiOptions& opts) {
                 return true;
             }
             if (ev == Event::Escape) {
-                if (st.modal == ModalKind::Presets) {
+                if (st.modal == ModalKind::Confirm && confirm_cancel_action) {
+                    confirm_cancel_action();
+                } else if (st.modal == ModalKind::Presets) {
                     set_modal(ModalKind::EditMapping);
                     input_from->TakeFocus();
                 } else {
@@ -1848,7 +1921,7 @@ int run_tui(const TuiOptions& opts) {
 
         // --- Main Screen (ModalKind::None) ---
         if (ev == Event::Special("\x03") || ev == Event::Character('q')) {
-            if (st.model.is_dirty()) {
+            if (st.model.is_dirty() || st.daemon_reload_pending) {
                 open_unsaved_quit();
             } else {
                 request_exit();
@@ -1863,26 +1936,29 @@ int run_tui(const TuiOptions& opts) {
                 if (st.devices_box.Contain(m.x, m.y)) {
                     switch_pane(ActivePane::Devices);
                     device_menu->OnEvent(ev);
-                    st.model.set_selected_device(st.model.selected_device());
-                    rebuild_mapping_labels(st);
+                    commit_device_selection();
                     return true;
                 }
                 if (st.mappings_box.Contain(m.x, m.y)) {
                     switch_pane(ActivePane::Mappings);
                     mapping_menu->OnEvent(ev);
+                    commit_mapping_selection();
                     return true;
                 }
                 return true;
             }
             if (m.button == Mouse::WheelUp || m.button == Mouse::WheelDown) {
+                // Wheel focuses the pane it scrolls, matching click behavior.
                 if (st.devices_box.Contain(m.x, m.y)) {
+                    switch_pane(ActivePane::Devices);
                     device_menu->OnEvent(ev);
-                    st.model.set_selected_device(st.model.selected_device());
-                    rebuild_mapping_labels(st);
+                    commit_device_selection();
                     return true;
                 }
                 if (st.mappings_box.Contain(m.x, m.y)) {
+                    switch_pane(ActivePane::Mappings);
                     mapping_menu->OnEvent(ev);
+                    commit_mapping_selection();
                     return true;
                 }
                 return true;
@@ -1909,10 +1985,10 @@ int run_tui(const TuiOptions& opts) {
         auto forward_to_active_menu = [&](Event nav_ev) {
             if (st.active_pane == ActivePane::Devices) {
                 device_menu->OnEvent(nav_ev);
-                st.model.set_selected_device(st.model.selected_device());
-                rebuild_mapping_labels(st);
+                commit_device_selection();
             } else {
                 mapping_menu->OnEvent(nav_ev);
+                commit_mapping_selection();
             }
         };
 

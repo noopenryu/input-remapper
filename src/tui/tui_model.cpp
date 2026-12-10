@@ -71,6 +71,11 @@ std::vector<uint16_t> canonical_trigger(std::span<const uint16_t> codes) {
     return out;
 }
 
+bool same_device_identity(const DeviceProfile& a, const DeviceProfile& b) {
+    return to_lower_copy(trim_copy(a.name)) == to_lower_copy(trim_copy(b.name)) &&
+           a.vendor_id == b.vendor_id && a.product_id == b.product_id;
+}
+
 std::string format_rule_brief(const MappingRule& rule) {
     std::string base = std::format("{} -> {} [{}]",
                                    format_key_combo(rule.from),
@@ -202,6 +207,14 @@ void TuiModel::push_undo(std::string label) {
 }
 
 std::expected<std::string, std::string> TuiModel::add_device(DeviceProfile profile) {
+    profile.name = trim_copy(profile.name);
+    for (const auto& existing : config_.devices) {
+        if (same_device_identity(existing, profile)) {
+            return std::unexpected(std::format(
+                "Device profile '{}' ({}) already exists", device_display_name(profile),
+                format_device_id_pair(profile)));
+        }
+    }
     AppConfig candidate = config_;
     candidate.devices.push_back(profile);
     if (auto valid = validate_config(candidate); !valid) {
@@ -221,6 +234,14 @@ std::expected<std::string, std::string> TuiModel::update_device(size_t dev_idx,
                                                                 DeviceProfile profile) {
     if (dev_idx >= config_.devices.size()) {
         return std::unexpected("Selected device no longer exists");
+    }
+    profile.name = trim_copy(profile.name);
+    for (size_t i = 0; i < config_.devices.size(); ++i) {
+        if (i != dev_idx && same_device_identity(config_.devices[i], profile)) {
+            return std::unexpected(std::format(
+                "Another device profile '{}' ({}) already exists",
+                device_display_name(profile), format_device_id_pair(profile)));
+        }
     }
     AppConfig candidate = config_;
     candidate.devices[dev_idx] = profile;
@@ -427,21 +448,34 @@ ConfigDiff TuiModel::compute_diff() const {
         }
     }
 
-    // Pass 2: unique name match (handles VID/PID updates).
+    // Pass 2: unique name match (handles VID/PID updates). Only pair by name when it
+    // occurs exactly once among the still-unmatched profiles on both sides.
     for (size_t ni = 0; ni < new_n; ++ni) {
         if (new_matched[ni] || config_.devices[ni].name.empty()) {
             continue;
         }
+        const auto& name = config_.devices[ni].name;
+        size_t new_count = 0;
+        for (size_t nj = 0; nj < new_n; ++nj) {
+            if (!new_matched[nj] && config_.devices[nj].name == name) {
+                ++new_count;
+            }
+        }
+        if (new_count != 1) {
+            continue;
+        }
+        size_t old_count = 0;
+        size_t found_oi = old_n;
         for (size_t oi = 0; oi < old_n; ++oi) {
-            if (old_matched[oi]) {
-                continue;
+            if (!old_matched[oi] && saved_config_.devices[oi].name == name) {
+                ++old_count;
+                found_oi = oi;
             }
-            if (saved_config_.devices[oi].name == config_.devices[ni].name) {
-                old_matched[oi] = true;
-                new_matched[ni] = true;
-                pairs.emplace_back(oi, ni);
-                break;
-            }
+        }
+        if (old_count == 1) {
+            old_matched[found_oi] = true;
+            new_matched[ni] = true;
+            pairs.emplace_back(found_oi, ni);
         }
     }
 
@@ -659,6 +693,7 @@ DeviceDraftValidation validate_device_draft(std::string_view name,
     }
 
     out.valid = true;
+    out.name = trimmed_name;
     out.vendor_id = *vid;
     out.product_id = *pid;
     return out;
