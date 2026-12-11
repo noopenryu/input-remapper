@@ -1,4 +1,7 @@
+#include "daemon/device_manager.hpp"
+#include "daemon/evdev_device.hpp"
 #include "daemon/ipc_server.hpp"
+#include "daemon/uinput_device.hpp"
 #include "tui/capture_state.hpp"
 #include "tui/ipc_client.hpp"
 
@@ -6,6 +9,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <format>
@@ -138,9 +142,9 @@ TEST_CASE("CaptureRecorder handles mouse buttons, chords, stray releases, and ca
     const uint64_t g2 = rec.begin(true);
     REQUIRE(rec.target_to());
     REQUIRE(rec.on_event(g2, {"Kbd", "KEY_LEFTCTRL", 1}).text == "KEY_LEFTCTRL");
-    REQUIRE(rec.on_event(g2, {"Mouse", "BTN_EXTRA", 1}).text == "KEY_LEFTCTRL + BTN_EXTRA");
+    REQUIRE(rec.on_event(g2, {"Kbd", "BTN_EXTRA", 1}).text == "KEY_LEFTCTRL + BTN_EXTRA");
     // Releasing one key while another is still held must not complete yet.
-    REQUIRE(rec.on_event(g2, {"Mouse", "BTN_EXTRA", 0}).kind == umr::CaptureStepKind::Ignored);
+    REQUIRE(rec.on_event(g2, {"Kbd", "BTN_EXTRA", 0}).kind == umr::CaptureStepKind::Ignored);
     REQUIRE(rec.active());
 
     auto done = rec.on_event(g2, {"Kbd", "KEY_LEFTCTRL", 0});
@@ -247,7 +251,9 @@ TEST_CASE("StreamSession::stop inside on_error callback does not deadlock", "[ip
             }
             cv.notify_all();
         });
-    REQUIRE(res.has_value());
+    // Handshake: an ERR acknowledgement now fails start_stream directly
+    // (and is still surfaced through on_error) instead of fake success (M30).
+    REQUIRE_FALSE(res.has_value());
 
     {
         std::unique_lock lk(mu);
@@ -450,4 +456,128 @@ TEST_CASE("IpcServer and IpcClient end-to-end streaming and dead-client cleanup"
     run_loop.store(false, std::memory_order_release);
     srv_thread.join();
     server.stop();
+}
+
+TEST_CASE("CaptureRecorder pins to first device; other devices ignored (M29)", "[capture]") {
+    umr::CaptureRecorder rec;
+    const uint64_t g = rec.begin(false);
+    REQUIRE(rec.on_event(g, {"MouseA", "KEY_A", 1}).kind == umr::CaptureStepKind::Updated);
+    REQUIRE(rec.pinned_device() == "MouseA");
+    // Same-named key on a second device neither extends nor releases.
+    REQUIRE(rec.on_event(g, {"MouseB", "KEY_A", 1}).kind == umr::CaptureStepKind::Ignored);
+    REQUIRE(rec.on_event(g, {"MouseB", "KEY_A", 0}).kind == umr::CaptureStepKind::Ignored);
+    REQUIRE(rec.active());
+    auto done = rec.on_event(g, {"MouseA", "KEY_A", 0});
+    REQUIRE(done.kind == umr::CaptureStepKind::Completed);
+    REQUIRE(done.text == "KEY_A");
+
+    // Chord length is capped at the trigger limit.
+    const uint64_t g2 = rec.begin(false);
+    std::string text;
+    for (int i = 0; i < 8; ++i) {
+        text = rec.on_event(g2, {"Kbd", "KEY_" + std::to_string(i), 1}).text;
+        (void)text;
+    }
+    // At most 6 keys recorded for a trigger.
+    size_t plus = 0;
+    for (char c : text) if (c == '+') ++plus;
+    REQUIRE(plus <= 5);
+}
+
+TEST_CASE("IpcClient rejects truncated LIST_DEVICES (EOF before END) (M11)", "[ipc][stream]") {
+    TempSocketPath sock;
+    MockUnixServer server(sock.path());
+    std::jthread server_thread([&](std::stop_token) {
+        int cfd = server.accept_one();
+        if (cfd < 0) return;
+        (void)MockUnixServer::recv_line(cfd);
+        (void)MockUnixServer::send_str(
+            cfd, "BEGIN DEVICES\n/dev/input/event0\tMouse\t046d\t1234\t0\t1\t1\tProf\n");
+        ::close(cfd);  // no END terminator
+    });
+    umr::IpcClient client(sock.path());
+    auto devs = client.list_devices();
+    server_thread.join();
+    REQUIRE_FALSE(devs.has_value());
+}
+
+TEST_CASE("DeviceManager timed retry backoff and due scheduling (M22)", "[devices][retry]") {
+    // Exponential backoff, capped.
+    REQUIRE(umr::DeviceManager::retry_delay_ms(0) == 1000);
+    REQUIRE(umr::DeviceManager::retry_delay_ms(1) == 2000);
+    REQUIRE(umr::DeviceManager::retry_delay_ms(2) == 4000);
+    REQUIRE(umr::DeviceManager::retry_delay_ms(3) == 8000);
+    REQUIRE(umr::DeviceManager::retry_delay_ms(4) == 16000);
+    REQUIRE(umr::DeviceManager::retry_delay_ms(5) == 30000);
+    REQUIRE(umr::DeviceManager::retry_delay_ms(99) == 30000);
+
+    umr::DeviceManager mgr;
+    auto fd_cb = [](int, bool) { return true; };
+
+    // Not due yet: nothing attempted, entry retained.
+    mgr.schedule_retry("/dev/input/event99");
+    REQUIRE(mgr.pending_retry_count() == 1);
+    REQUIRE(mgr.retry_due_devices(fd_cb) == 0);
+    REQUIRE(mgr.pending_retry_count() == 1);
+
+    // Due (zero delay): attempted once; open fails in this environment, so
+    // it is rescheduled with backoff rather than dropped.
+    mgr.schedule_retry("/dev/input/event99", std::chrono::milliseconds(0));
+    REQUIRE(mgr.retry_due_devices(fd_cb) == 1);
+    REQUIRE(mgr.pending_retry_count() == 1);
+}
+
+TEST_CASE("default EvdevDevice/UinputDevice are safe no-ops; bad paths fail (M21/L12)", "[devices]") {
+    umr::EvdevDevice evdev;
+    REQUIRE(evdev.pressed_key_codes().empty());
+    REQUIRE_FALSE(evdev.any_key_pressed());
+    REQUIRE_FALSE(evdev.writable());
+    REQUIRE_FALSE(evdev.has_event_code(EV_LED, LED_CAPSL));
+    REQUIRE_FALSE(evdev.write_event(EV_LED, LED_CAPSL, 1));
+
+    umr::UinputDevice uinput;
+    REQUIRE(uinput.event_fd() < 0);
+    REQUIRE_FALSE(uinput.valid());
+    umr::InputEvent out{};
+    REQUIRE_FALSE(uinput.read_kernel_event(out));
+    REQUIRE_FALSE(uinput.emit(EV_KEY, KEY_A, 1));
+
+    // /dev/null is not an evdev device: open must fail cleanly, at either
+    // the O_RDWR or the read-only fallback step.
+    REQUIRE_FALSE(umr::EvdevDevice::open("/dev/null").has_value());
+    REQUIRE_FALSE(umr::EvdevDevice::open("/nonexistent/event0").has_value());
+}
+
+TEST_CASE("IpcServer refuses non-socket paths and live-instance hijack (H8)", "[ipc][server]") {
+    TempSocketPath sock;
+    // Regular file at the socket path: refused, file untouched.
+    {
+        FILE* f = std::fopen(sock.path().c_str(), "w");
+        REQUIRE(f != nullptr);
+        std::fputs("important", f);
+        std::fclose(f);
+    }
+    umr::IpcServer server;
+    REQUIRE_FALSE(server.start(sock.path()).has_value());
+    REQUIRE(std::filesystem::exists(sock.path()));
+    REQUIRE_FALSE(std::filesystem::is_socket(sock.path()));
+
+    // Live instance: a second server must not hijack the path.
+    std::filesystem::remove(sock.path());
+    umr::IpcServer first;
+    REQUIRE(first.start(sock.path()).has_value());
+    umr::IpcServer second;
+    REQUIRE_FALSE(second.start(sock.path()).has_value());
+    REQUIRE(std::filesystem::is_socket(sock.path()));
+
+    // stop() must not unlink a replacement placed at the path afterwards.
+    std::filesystem::remove(sock.path());
+    {
+        FILE* f = std::fopen(sock.path().c_str(), "w");
+        REQUIRE(f != nullptr);
+        std::fclose(f);
+    }
+    first.stop();
+    REQUIRE(std::filesystem::exists(sock.path()));
+    REQUIRE_FALSE(std::filesystem::is_socket(sock.path()));
 }

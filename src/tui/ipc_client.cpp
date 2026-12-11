@@ -1,6 +1,7 @@
 #include "tui/ipc_client.hpp"
 
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <fcntl.h>
 #include <format>
@@ -16,6 +17,8 @@ namespace umr {
 namespace {
 
 constexpr size_t kMaxRxBufferBytes = 65536;
+constexpr size_t kMaxTotalResponseBytes = 1u << 20;
+constexpr size_t kMaxResponseLines = 4096;
 
 class UniqueFd {
 public:
@@ -119,11 +122,20 @@ std::expected<int, std::string> IpcClient::connect_socket(const std::string& pat
         return std::unexpected(std::format("socket() failed: {}", std::strerror(errno)));
     }
 
-    timeval tv{};
-    tv.tv_sec = timeout_ms / 1000;
-    tv.tv_usec = (timeout_ms % 1000) * 1000;
-    ::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    ::setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    auto set_timeouts = [&](int ms) -> std::expected<void, std::string> {
+        timeval tv{};
+        tv.tv_sec = ms / 1000;
+        tv.tv_usec = (ms % 1000) * 1000;
+        if (::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
+            ::setsockopt(fd.get(), SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
+            return std::unexpected(
+                std::format("setsockopt(IP timeout) failed: {}", std::strerror(errno)));
+        }
+        return {};
+    };
+    if (auto ok = set_timeouts(timeout_ms); !ok) {
+        return std::unexpected(ok.error());
+    }
 
     sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
@@ -132,9 +144,39 @@ std::expected<int, std::string> IpcClient::connect_socket(const std::string& pat
     }
     std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
 
+    // Non-blocking connect bounded by poll, so the timeout applies to the
+    // connect itself (blocking connect ignores SO_SNDTIMEO on Linux) (M27).
+    int flags = ::fcntl(fd.get(), F_GETFL, 0);
+    if (flags < 0 || ::fcntl(fd.get(), F_SETFL, flags | O_NONBLOCK) < 0) {
+        return std::unexpected(std::format("fcntl(nonblock) failed: {}", std::strerror(errno)));
+    }
     if (::connect(fd.get(), reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
-        return std::unexpected(
-            std::format("Cannot connect to daemon at '{}': {}", path, std::strerror(errno)));
+        if (errno != EINPROGRESS) {
+            return std::unexpected(
+                std::format("Cannot connect to daemon at '{}': {}", path, std::strerror(errno)));
+        }
+        pollfd pfd{fd.get(), POLLOUT, 0};
+        int pr = ::poll(&pfd, 1, timeout_ms);
+        if (pr == 0) {
+            return std::unexpected(
+                std::format("Cannot connect to daemon at '{}': timed out after {} ms", path, timeout_ms));
+        }
+        if (pr < 0) {
+            if (errno == EINTR) {
+                return std::unexpected("Connect interrupted");
+            }
+            return std::unexpected(
+                std::format("Cannot connect to daemon at '{}': {}", path, std::strerror(errno)));
+        }
+        int so_err = 0;
+        socklen_t slen = sizeof(so_err);
+        if (::getsockopt(fd.get(), SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
+            return std::unexpected(std::format("Cannot connect to daemon at '{}': {}",
+                                               path, std::strerror(so_err != 0 ? so_err : errno)));
+        }
+    }
+    if (::fcntl(fd.get(), F_SETFL, flags) < 0) {
+        return std::unexpected(std::format("fcntl(restore flags) failed: {}", std::strerror(errno)));
     }
     return fd.release();
 }
@@ -151,29 +193,56 @@ std::expected<std::vector<std::string>, std::string> IpcClient::request_lines(
         return std::unexpected(sent.error());
     }
 
+    // Total deadline (M27): a peer trickling one byte per recv-timeout must
+    // not extend the call indefinitely. Each recv gets only the remaining
+    // budget; total bytes and completed lines are also capped (M11).
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     std::vector<std::string> lines;
     std::string rx;
+    size_t total_bytes = 0;
     char buf[2048];
     while (true) {
+        auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             deadline - std::chrono::steady_clock::now())
+                             .count();
+        if (remaining <= 0) {
+            return std::unexpected("IPC request timed out");
+        }
+        timeval tv{};
+        tv.tv_sec = static_cast<time_t>(remaining / 1000);
+        tv.tv_usec = static_cast<suseconds_t>((remaining % 1000) * 1000);
+        if (::setsockopt(fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+            return std::unexpected(
+                std::format("setsockopt(SO_RCVTIMEO) failed: {}", std::strerror(errno)));
+        }
+
         ssize_t n = ::recv(fd.get(), buf, sizeof(buf), 0);
         if (n > 0) {
-            if (rx.size() + static_cast<size_t>(n) > kMaxRxBufferBytes) {
-                return std::unexpected("IPC response exceeded buffer limit");
+            total_bytes += static_cast<size_t>(n);
+            if (total_bytes > kMaxTotalResponseBytes) {
+                return std::unexpected("IPC response exceeded total size limit");
             }
             rx.append(buf, static_cast<size_t>(n));
             size_t nl = std::string::npos;
             while ((nl = rx.find('\n')) != std::string::npos) {
                 std::string line = rx.substr(0, nl);
                 rx.erase(0, nl + 1);
-                lines.push_back(line);
-                if (!multiline || line == "END" || line.starts_with("ERR ")) {
+                lines.push_back(std::move(line));
+                if (lines.size() > kMaxResponseLines) {
+                    return std::unexpected("IPC response exceeded line limit");
+                }
+                if (!multiline || lines.back() == "END" || lines.back().starts_with("ERR ")) {
                     return lines;
                 }
+            }
+            if (rx.size() > kMaxRxBufferBytes) {
+                return std::unexpected("IPC response exceeded buffer limit");
             }
             continue;
         }
         if (n == 0) {
-            break;
+            break;  // EOF: handled strictly below (M11)
         }
         if (errno == EINTR) {
             continue;
@@ -181,6 +250,13 @@ std::expected<std::vector<std::string>, std::string> IpcClient::request_lines(
         return std::unexpected(std::format("IPC recv failed: {}", std::strerror(errno)));
     }
 
+    if (multiline) {
+        return std::unexpected(
+            "Truncated multiline response from daemon (EOF before END)");
+    }
+    if (!rx.empty()) {
+        return std::unexpected("Unterminated final line in daemon response");
+    }
     if (lines.empty()) {
         return std::unexpected("Empty response from daemon");
     }
@@ -203,37 +279,48 @@ std::expected<std::vector<ipc::DeviceInfo>, std::string> IpcClient::list_devices
     if (lines->front().starts_with("ERR ")) {
         return std::unexpected(lines->front().substr(4));
     }
+    if (lines->front() != "BEGIN DEVICES" || lines->back() != "END") {
+        return std::unexpected("Malformed device list from daemon (missing BEGIN/END)");
+    }
     std::vector<ipc::DeviceInfo> devs;
-    for (const auto& line : *lines) {
-        if (line == "BEGIN DEVICES" || line == "END" || line.empty()) {
-            continue;
-        }
+    for (size_t i = 1; i + 1 < lines->size(); ++i) {
+        const auto& line = (*lines)[i];
         auto dev = ipc::decode_device_info(line);
-        if (dev) {
-            devs.push_back(std::move(*dev));
+        if (!dev) {
+            return std::unexpected(dev.error());
         }
+        devs.push_back(std::move(*dev));
     }
     return devs;
 }
+
+namespace {
+// Any non-ERR first line used to be accepted as success (M11); only an
+// explicit OK counts.
+std::expected<void, std::string> expect_ok(const std::vector<std::string>& lines) {
+    if (lines.empty()) return std::unexpected("Empty response from daemon");
+    if (lines.front().starts_with("ERR ")) {
+        return std::unexpected(lines.front().substr(4));
+    }
+    if (lines.front() == "OK" || lines.front().starts_with("OK ")) {
+        return {};
+    }
+    return std::unexpected(std::format("Unexpected daemon response: '{}'", lines.front()));
+}
+}  // namespace
 
 std::expected<void, std::string> IpcClient::reload(const std::string& config_path) const {
     auto lines = request_lines(
         socket_path_, ipc::encode_command(ipc::CommandKind::Reload, config_path), false, 5000);
     if (!lines) return std::unexpected(lines.error());
-    if (lines->front().starts_with("ERR ")) {
-        return std::unexpected(lines->front().substr(4));
-    }
-    return {};
+    return expect_ok(*lines);
 }
 
 std::expected<void, std::string> IpcClient::set_paused(bool paused) const {
     auto kind = paused ? ipc::CommandKind::Pause : ipc::CommandKind::Resume;
     auto lines = request_lines(socket_path_, ipc::encode_command(kind), false);
     if (!lines) return std::unexpected(lines.error());
-    if (lines->front().starts_with("ERR ")) {
-        return std::unexpected(lines->front().substr(4));
-    }
-    return {};
+    return expect_ok(*lines);
 }
 
 IpcClient::StreamSession::~StreamSession() {
@@ -283,7 +370,7 @@ std::expected<void, std::string> IpcClient::StreamSession::start_stream(
         return std::unexpected("Cannot restart stream from within its own callback");
     }
 
-    std::scoped_lock lifecycle_lock(lifecycle_mu_);
+    std::unique_lock lifecycle_lock(lifecycle_mu_);
     request_stop();
     if (worker_.joinable()) {
         worker_.request_stop();
@@ -302,6 +389,46 @@ std::expected<void, std::string> IpcClient::StreamSession::start_stream(
 
     if (auto sent = send_all(sock_fd.get(), ipc::encode_command(start_cmd)); !sent) {
         return std::unexpected(std::format("Failed to start stream: {}", sent.error()));
+    }
+
+    // Handshake (M30): read the daemon's OK/ERR acknowledgement before
+    // reporting success. An ERR (or garbage/EOF) fails the start call, and
+    // is also surfaced through on_error for callers that only watch it.
+    {
+        const auto hs_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        std::string hs;
+        char ch = 0;
+        bool got_line = false;
+        while (std::chrono::steady_clock::now() < hs_deadline) {
+            ssize_t n = ::recv(sock_fd.get(), &ch, 1, 0);
+            if (n == 1) {
+                if (ch == '\n') { got_line = true; break; }
+                hs.push_back(ch);
+                if (hs.size() > 4096) break;
+                continue;
+            }
+            if (n == 0) break;
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (!got_line) {
+            return std::unexpected("Daemon did not acknowledge stream start");
+        }
+        if (hs.starts_with("ERR ")) {
+            std::string err = hs.substr(4);
+            // Release the lifecycle lock before invoking user code: on_error
+            // may legitimately call stop(), which takes the same lock.
+            lifecycle_lock.unlock();
+            if (on_error) {
+                try { on_error(err); } catch (...) {}
+            }
+            return std::unexpected(err);
+        }
+        if (hs != "OK" && !hs.starts_with("OK ")) {
+            return std::unexpected(
+                std::format("Unexpected stream-start response: '{}'", hs));
+        }
     }
 
     if (auto nb = set_nonblocking(sock_fd.get()); !nb) {
@@ -337,18 +464,34 @@ std::expected<void, std::string> IpcClient::StreamSession::start_stream(
                 return ctrl->stop_requested.load(std::memory_order_acquire) || st.stop_requested();
             };
 
+            // Callback exceptions must never kill the process from the
+            // worker thread (M30).
+            auto safe_error = [&](std::string msg) {
+                if (on_error) {
+                    try { on_error(std::move(msg)); } catch (...) {}
+                }
+            };
+            auto safe_line = [&](const std::string& line) {
+                if (on_line) {
+                    try { on_line(line); } catch (...) {}
+                }
+            };
+
             while (!done && !is_stopped()) {
                 pollfd pfds[2]{
                     {sock.get(), POLLIN, 0},
                     {ctrl->wake_fd.get(), POLLIN, 0},
                 };
-                int pr = ::poll(pfds, 2, -1);
+                // Bounded poll cycles: the wake fd still stops us promptly,
+                // and the loop re-checks stop state periodically instead of
+                // parking forever on an idle stream (M30).
+                int pr = ::poll(pfds, 2, 1000);
                 if (pr < 0) {
                     if (errno == EINTR) {
                         continue;
                     }
                     if (!is_stopped() && on_error) {
-                        on_error(std::format("Stream poll failed: {}", std::strerror(errno)));
+                        safe_error(std::format("Stream poll failed: {}", std::strerror(errno)));
                     }
                     break;
                 }
@@ -362,7 +505,7 @@ std::expected<void, std::string> IpcClient::StreamSession::start_stream(
                         if (n > 0) {
                             if (rx.size() + static_cast<size_t>(n) > kMaxRxBufferBytes) {
                                 if (!is_stopped() && on_error) {
-                                    on_error("IPC stream buffer overflow");
+                                    safe_error("IPC stream buffer overflow");
                                 }
                                 done = true;
                                 break;
@@ -374,14 +517,14 @@ std::expected<void, std::string> IpcClient::StreamSession::start_stream(
                                 rx.erase(0, nl + 1);
                                 if (line.starts_with("ERR ")) {
                                     if (on_error) {
-                                        on_error(line.substr(4));
+                                        safe_error(line.substr(4));
                                     }
                                     done = true;
                                     break;
                                 }
                                 if (line.starts_with(prefix)) {
                                     if (on_line) {
-                                        on_line(line);
+                                        safe_line(line);
                                     }
                                 }
                             }
@@ -389,7 +532,7 @@ std::expected<void, std::string> IpcClient::StreamSession::start_stream(
                         }
                         if (n == 0) {
                             if (!is_stopped() && on_error) {
-                                on_error("Daemon stream disconnected");
+                                safe_error("Daemon stream disconnected");
                             }
                             done = true;
                             break;
@@ -400,14 +543,14 @@ std::expected<void, std::string> IpcClient::StreamSession::start_stream(
                         if (errno == EAGAIN || errno == EWOULDBLOCK) {
                             if ((pfds[0].revents & (POLLHUP | POLLERR | POLLNVAL)) != 0) {
                                 if (!is_stopped() && on_error) {
-                                    on_error("Daemon stream disconnected");
+                                    safe_error("Daemon stream disconnected");
                                 }
                                 done = true;
                             }
                             break;
                         }
                         if (!is_stopped() && on_error) {
-                            on_error("Daemon stream disconnected");
+                            safe_error("Daemon stream disconnected");
                         }
                         done = true;
                         break;

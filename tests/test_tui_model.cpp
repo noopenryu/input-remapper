@@ -365,6 +365,46 @@ TEST_CASE("TuiModel compute_diff only pairs by name when it is unique", "[tui][d
     }
 }
 
+TEST_CASE("device draft VID/PID parsing is decimal unless 0x-prefixed (M6)", "[tui][val]") {
+    auto v = umr::validate_device_draft("Mouse", "010", "0x10");
+    REQUIRE(v.valid);
+    REQUIRE(v.vendor_id == 10);
+    REQUIRE(v.product_id == 16);
+    auto v2 = umr::validate_device_draft("Mouse", "08", "09");
+    REQUIRE(v2.valid);
+    REQUIRE(v2.vendor_id == 8);
+    REQUIRE(v2.product_id == 9);
+}
+
+TEST_CASE("compute_diff ignores trigger reorder and case-only renames are modifications (L7)",
+          "[tui][diff]") {
+    umr::AppConfig cfg;
+    umr::DeviceProfile dev;
+    dev.name = "Mouse";
+    dev.mappings.push_back(umr::MappingRule{
+        .from = {KEY_LEFTALT, KEY_H},
+        .to = {KEY_LEFT},
+        .mode = umr::TriggerMode::Hold,
+        .description = "chord",
+    });
+    cfg.devices.push_back(dev);
+    umr::TuiModel model(cfg);
+
+    auto reordered = model.config().devices[0].mappings[0];
+    reordered.from = {KEY_H, KEY_LEFTALT};
+    REQUIRE(model.update_mapping(0, 0, reordered).has_value());
+    // Pure trigger reorder is canonical-equal: no spurious "modified".
+    REQUIRE(model.compute_diff().empty());
+
+    auto renamed = model.config().devices[0];
+    renamed.name = "MOUSE";
+    REQUIRE(model.update_device(0, renamed).has_value());
+    auto diff = model.compute_diff();
+    REQUIRE(diff.added == 0);
+    REQUIRE(diff.removed == 0);
+    REQUIRE(diff.modified == 1);  // the rename itself
+}
+
 TEST_CASE("All common mapping presets parse cleanly and pass validate_config", "[tui][presets]") {
     auto presets = umr::common_mapping_presets();
     REQUIRE_FALSE(presets.empty());
