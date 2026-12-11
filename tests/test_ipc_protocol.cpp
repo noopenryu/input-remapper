@@ -61,3 +61,45 @@ TEST_CASE("IPC status, device info, capture, and monitor round-trip", "[ipc]") {
     REQUIRE_FALSE(umr::ipc::decode_capture_event("BAD LINE").has_value());
     REQUIRE_FALSE(umr::ipc::decode_monitor_event("CAPTURE foo\tbar\t1").has_value());
 }
+
+TEST_CASE("IPC parsing rejects garbage the old lenient decoders accepted (M9)", "[ipc]") {
+    // Unexpected arguments on no-arg verbs.
+    REQUIRE_FALSE(umr::ipc::parse_command("PAUSE garbage arg").has_value());
+    REQUIRE_FALSE(umr::ipc::parse_command("STATUS extra").has_value());
+    auto reload_any = umr::ipc::parse_command("RELOAD /some/path.yaml");
+    REQUIRE(reload_any.has_value());  // daemon-side policy decides the path
+
+    // Status: missing OK, garbage booleans, missing/duplicate/unknown fields.
+    REQUIRE_FALSE(umr::ipc::decode_status("OK paused=2\tuptime=1\tdevices=1\tevents=1\tconfig=x").has_value());
+    REQUIRE_FALSE(umr::ipc::decode_status("x=1").has_value());
+    REQUIRE_FALSE(umr::ipc::decode_status("paused=1").has_value());
+    REQUIRE_FALSE(umr::ipc::decode_status("OK paused=1\tuptime=1").has_value());
+    REQUIRE_FALSE(umr::ipc::decode_status(
+        "OK paused=1\tpaused=0\tuptime=1\tdevices=1\tevents=1\tconfig=x").has_value());
+    REQUIRE_FALSE(umr::ipc::decode_status(
+        "OK paused=1\tuptime=1\tdevices=1\tevents=1\tconfig=x\tbogus=1").has_value());
+
+    // Device line: exactly 8 fields, strict booleans.
+    REQUIRE_FALSE(umr::ipc::decode_device_info("/dev/input/e0\tMouse\t046d\t1234\t1\t0\t1\tProf\textra").has_value());
+    REQUIRE_FALSE(umr::ipc::decode_device_info("/dev/input/e0\tMouse\t046d\t1234\t2\t0\t1\tProf").has_value());
+    REQUIRE_FALSE(umr::ipc::decode_device_info("/dev/input/e0\tMouse\t046d\t1234\t1\t0\t1").has_value());
+
+    // Capture: value range and non-empty fields.
+    REQUIRE_FALSE(umr::ipc::decode_capture_event("CAPTURE Mouse\tBTN_A\t-1").has_value());
+    REQUIRE_FALSE(umr::ipc::decode_capture_event("CAPTURE Mouse\tBTN_A\t9").has_value());
+    REQUIRE_FALSE(umr::ipc::decode_capture_event("CAPTURE Mouse\t\t1").has_value());
+}
+
+TEST_CASE("sanitize_field strips ESC/control bytes; trailing spaces survive (M9/M10)", "[ipc]") {
+    std::string dirty = "Dev\x1b[2Jice\tName\n";
+    std::string clean = umr::ipc::sanitize_field(dirty);
+    REQUIRE(clean.find('\x1b') == std::string::npos);
+    REQUIRE(clean.find('\t') == std::string::npos);
+    REQUIRE(clean.find('\n') == std::string::npos);
+
+    umr::ipc::DaemonStatus st{false, "/etc/some path/config.yaml ", 1, 0, 0};
+    auto wire = umr::ipc::encode_status(st);
+    auto dec = umr::ipc::decode_status(wire);
+    REQUIRE(dec.has_value());
+    REQUIRE(dec->config_path == "/etc/some path/config.yaml ");
+}
