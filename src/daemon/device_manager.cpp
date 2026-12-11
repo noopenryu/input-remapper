@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <format>
 #include <linux/input.h>
+#include <set>
 
 namespace umr {
 namespace {
@@ -58,7 +59,159 @@ std::expected<void, std::string> DeviceManager::init() {
         return std::unexpected(mouse.error());
     }
     virtual_mouse_ = std::move(*mouse);
+
+    // Register the shared virtual keyboard's event fd for LED mirroring
+    // when an epoll callback is already installed (M21).
+    if (fd_change_cb_ && virtual_keyboard_event_fd_ < 0) {
+        if (virtual_keyboard_.enable_event_reading()) {
+            virtual_keyboard_event_fd_ = virtual_keyboard_.event_fd();
+            if (virtual_keyboard_event_fd_ >= 0) {
+                fd_change_cb_(virtual_keyboard_event_fd_, true);
+            }
+        }
+    }
     return {};
+}
+
+void DeviceManager::set_fd_change_callback(FdChangeCallback cb) {
+    fd_change_cb_ = std::move(cb);
+    // Late registration (called again from the run loop): hook up the
+    // virtual keyboard fd if init() ran before any callback existed.
+    if (fd_change_cb_ && virtual_keyboard_.valid() && virtual_keyboard_event_fd_ < 0) {
+        if (virtual_keyboard_.enable_event_reading()) {
+            virtual_keyboard_event_fd_ = virtual_keyboard_.event_fd();
+            if (virtual_keyboard_event_fd_ >= 0) {
+                fd_change_cb_(virtual_keyboard_event_fd_, true);
+            }
+        }
+    }
+}
+
+int DeviceManager::retry_delay_ms(int attempts) noexcept {
+    if (attempts <= 0) return 1000;
+    int shift = std::min(attempts, 5);
+    return std::min(30000, 1000 << shift);
+}
+
+void DeviceManager::schedule_retry(const std::string& path) {
+    auto it = pending_retries_.find(path);
+    int attempts = (it == pending_retries_.end()) ? 0 : it->second.attempts;
+    pending_retries_[path] = PendingRetry{
+        .next_attempt = std::chrono::steady_clock::now() +
+                        std::chrono::milliseconds(retry_delay_ms(attempts)),
+        .attempts = attempts + 1,
+    };
+}
+
+void DeviceManager::schedule_retry(const std::string& path,
+                                   std::chrono::steady_clock::duration delay) {
+    auto it = pending_retries_.find(path);
+    int attempts = (it == pending_retries_.end()) ? 0 : it->second.attempts;
+    pending_retries_[path] = PendingRetry{
+        .next_attempt = std::chrono::steady_clock::now() + delay,
+        .attempts = attempts + 1,
+    };
+}
+
+size_t DeviceManager::retry_due_devices(const FdChangeCallback& on_fd_change) {
+    const auto now = std::chrono::steady_clock::now();
+    std::vector<std::string> due;
+    for (const auto& [path, retry] : pending_retries_) {
+        if (retry.next_attempt <= now) {
+            due.push_back(path);
+        }
+    }
+    size_t attempted = 0;
+    for (const auto& path : due) {
+        ++attempted;
+        log_debug("Retrying device '{}' (timed reopen, M22)", path);
+        if (auto it = devices_.find(path); it != devices_.end()) {
+            // Known device whose grab/configure failed: retry in place.
+            configure_device(it->second, current_config_);
+            if (it->second.evdev.is_grabbed()) {
+                pending_retries_.erase(path);
+            } else {
+                schedule_retry(path);
+            }
+        } else {
+            // try_add_device re-schedules on open failure and clears the
+            // pending entry on success.
+            try_add_device(path, current_config_, on_fd_change);
+        }
+    }
+    return attempted;
+}
+
+void DeviceManager::register_passthrough_fd(ManagedDevice& dev) {
+    if (!dev.passthrough.has_value() || !fd_change_cb_) {
+        return;
+    }
+    if (!dev.passthrough->enable_event_reading()) {
+        log_debug("Could not enable LED reads on passthrough for '{}'", dev.evdev.name());
+        return;
+    }
+    int fd = dev.passthrough->event_fd();
+    if (fd < 0) return;
+    if (!fd_change_cb_(fd, true)) {
+        log_warn("Could not register passthrough event fd for '{}'; LED mirroring off",
+                 dev.evdev.name());
+        return;
+    }
+    passthrough_fd_to_path_[fd] = dev.evdev.path();
+}
+
+void DeviceManager::unregister_passthrough_fd(ManagedDevice& dev) {
+    if (!dev.passthrough.has_value()) return;
+    int fd = dev.passthrough->event_fd();
+    if (fd < 0) return;
+    if (fd_change_cb_) {
+        fd_change_cb_(fd, false);
+    }
+    passthrough_fd_to_path_.erase(fd);
+}
+
+bool DeviceManager::process_uinput_fd(int fd) {
+    const bool is_virtual_kbd = (fd == virtual_keyboard_event_fd_ && virtual_keyboard_.valid());
+    auto pt_it = passthrough_fd_to_path_.find(fd);
+    if (!is_virtual_kbd && pt_it == passthrough_fd_to_path_.end()) {
+        return false;
+    }
+
+    if (is_virtual_kbd) {
+        InputEvent ev{};
+        while (virtual_keyboard_.read_kernel_event(ev)) {
+            if (ev.type != EV_LED) continue;
+            // Shared virtual keyboard: broadcast LED state to every grabbed
+            // physical device that exposes this LED code (M21).
+            for (auto& [path, dev] : devices_) {
+                (void)path;
+                if (dev.evdev.is_grabbed() && dev.evdev.has_event_code(EV_LED, ev.code)) {
+                    dev.evdev.write_event(ev.type, ev.code, ev.value);
+                }
+            }
+        }
+        return true;
+    }
+
+    auto dev_it = devices_.find(pt_it->second);
+    if (dev_it == devices_.end()) {
+        passthrough_fd_to_path_.erase(pt_it);
+        return true;
+    }
+    ManagedDevice& dev = dev_it->second;
+    if (!dev.passthrough.has_value()) return true;
+    InputEvent ev{};
+    while (dev.passthrough->read_kernel_event(ev)) {
+        // Mirror compositor-originated LED/SW/SND state to the one physical
+        // device this passthrough represents (M21). EV_FF is deliberately
+        // not forwarded (per-device effect IDs; see class comment).
+        if (ev.type == EV_LED || ev.type == EV_SW || ev.type == EV_SND) {
+            if (dev.evdev.has_event_code(ev.type, ev.code)) {
+                dev.evdev.write_event(ev.type, ev.code, ev.value);
+            }
+        }
+    }
+    return true;
 }
 
 const DeviceProfile* DeviceManager::match_profile(const EvdevDevice& dev, const AppConfig& cfg) {
@@ -86,6 +239,7 @@ void DeviceManager::configure_device(ManagedDevice& dev, const AppConfig& cfg) {
     const DeviceProfile* profile = match_profile(dev.evdev, cfg);
     if (profile == nullptr || !profile->enabled || profile->mappings.empty()) {
         dev.evdev.ungrab();
+        unregister_passthrough_fd(dev);
         dev.passthrough.reset();
         dev.engine->load_rules({});
         dev.matched_profile = (profile != nullptr) ? profile->name : std::string{};
@@ -103,12 +257,32 @@ void DeviceManager::configure_device(ManagedDevice& dev, const AppConfig& cfg) {
             return;
         }
         dev.passthrough = std::move(*pt);
+        register_passthrough_fd(dev);  // LED/SW/SND mirroring (M21)
     }
 
     if (!dev.evdev.is_grabbed()) {
         if (auto grabbed = dev.evdev.grab_safe(cfg.grab_timeout_ms); !grabbed) {
             log_error("{}", grabbed.error());
+            unregister_passthrough_fd(dev);
             dev.passthrough.reset();
+            schedule_retry(dev.evdev.path());  // timed retry, not just next reload (M22)
+            return;
+        }
+    }
+
+    // M16/L12: a key held across this (re)configuration had its virtual
+    // output flushed above. Re-press still-held keys under the new rules so
+    // the held key does not silently die until re-pressed. The held set is
+    // the union of engine-tracked presses and kernel-reported state (the
+    // latter covers presses swallowed by the grab drain in the race window).
+    if (!paused_) {
+        std::set<uint16_t> held;
+        for (uint16_t code : dev.engine->pressed_codes()) held.insert(code);
+        for (uint16_t code : dev.evdev.pressed_key_codes()) held.insert(code);
+        for (uint16_t code : held) {
+            OutputBatch batch;
+            dev.engine->process(InputEvent{EV_KEY, code, 1}, batch);
+            emit_batch(dev, batch);
         }
     }
 }
@@ -122,7 +296,12 @@ void DeviceManager::try_add_device(const std::string& path,
 
     auto opened = EvdevDevice::open(path);
     if (!opened) {
+        // Transient open failures (device not ready yet, permissions still
+        // settling) are retried on the timed schedule instead of waiting
+        // for a replug (M22). Ineligible devices below are not scheduled:
+        // they are present and classified out, now and on every retry.
         log_debug("Skipping '{}': {}", path, opened.error());
+        schedule_retry(path);
         return;
     }
 
@@ -131,7 +310,11 @@ void DeviceManager::try_add_device(const std::string& path,
         return;
     }
 
-    if (!opened->has_keyboard_keys() && !opened->has_mouse_buttons()) {
+    // Classification normally requires keyboard/mouse capabilities, but an
+    // explicitly matching profile must be honored even for devices that
+    // expose neither has_* set (macro pads, BTN_EXTRA-only devices, ...) (M23).
+    if (!opened->has_keyboard_keys() && !opened->has_mouse_buttons() &&
+        match_profile(*opened, cfg) == nullptr) {
         log_debug("Ignoring non-key/mouse device '{}' ({})", opened->name(), path);
         return;
     }
@@ -147,10 +330,18 @@ void DeviceManager::try_add_device(const std::string& path,
              managed.evdev.name(), path, managed.evdev.vendor_id(), managed.evdev.product_id(),
              managed.evdev.is_grabbed());
 
+    // Opened+registered. Clear a pending retry only once grabbed; a
+    // grab-failure scheduled by configure_device must survive (M22).
+    if (managed.evdev.is_grabbed()) {
+        pending_retries_.erase(path);
+    }
     fd_to_path_[fd] = path;
     devices_.emplace(path, std::move(managed));
-    if (on_fd_change) {
-        on_fd_change(fd, true);
+    if (on_fd_change && !on_fd_change(fd, true)) {
+        // M15: a grabbed device that epoll cannot watch would silently
+        // swallow all input. Tear it down instead; hotplug/reload retries.
+        log_error("epoll registration failed for device at {}; removing it", path);
+        remove_device(path, {});
     }
 }
 
@@ -164,6 +355,7 @@ void DeviceManager::remove_device(const std::string& path, const FdChangeCallbac
     it->second.engine->flush_active(flush_batch);
     emit_batch(it->second, flush_batch);
     it->second.evdev.ungrab();
+    unregister_passthrough_fd(it->second);
 
     log_info("Removed device '{}' ({})", it->second.evdev.name(), path);
 
@@ -172,9 +364,13 @@ void DeviceManager::remove_device(const std::string& path, const FdChangeCallbac
     }
     fd_to_path_.erase(fd);
     devices_.erase(it);
+    // Timed reopen (M22): the same path may reappear (replug/re-enumeration)
+    // without relying solely on a udev "add" reaching us.
+    schedule_retry(path);
 }
 
 void DeviceManager::scan_initial(const AppConfig& cfg, const FdChangeCallback& on_fd_change) {
+    current_config_ = cfg;
     std::error_code ec;
     std::vector<std::string> paths;
     for (const auto& entry : std::filesystem::directory_iterator("/dev/input", ec)) {
@@ -196,14 +392,25 @@ void DeviceManager::handle_udev_event(const std::string& action,
     if (!devnode.starts_with("/dev/input/event")) {
         return;
     }
+    current_config_ = cfg;
     if (action == "add") {
         try_add_device(devnode, cfg, on_fd_change);
+    } else if (action == "change") {
+        // M22: retry devices whose open/grab failed transiently, and devices
+        // currently registered but ungrabbed. A plain re-add is a no-op in
+        // try_add_device when the path is already known, so configure here.
+        if (auto it = devices_.find(devnode); it != devices_.end()) {
+            configure_device(it->second, cfg);
+        } else {
+            try_add_device(devnode, cfg, on_fd_change);
+        }
     } else if (action == "remove") {
         remove_device(devnode, on_fd_change);
     }
 }
 
 void DeviceManager::apply_config(const AppConfig& cfg) {
+    current_config_ = cfg;
     for (auto& [path, dev] : devices_) {
         configure_device(dev, cfg);
     }
@@ -224,48 +431,82 @@ void DeviceManager::ungrab_all() {
         dev.engine->flush_active(flush_batch);
         emit_batch(dev, flush_batch);
         dev.evdev.ungrab();
+        unregister_passthrough_fd(dev);
         dev.passthrough.reset();
     }
+    if (virtual_keyboard_event_fd_ >= 0 && fd_change_cb_) {
+        fd_change_cb_(virtual_keyboard_event_fd_, false);
+        virtual_keyboard_event_fd_ = -1;
+    }
+    pending_retries_.clear();
+    reset_virtual_refcounts();
+}
+
+bool DeviceManager::filter_virtual_key(uint16_t code, int32_t value, bool mouse_target) noexcept {
+    if (code > KEY_MAX) {
+        return false;
+    }
+    auto& refs = mouse_target ? virtual_mouse_refcount_ : virtual_keyboard_refcount_;
+    if (value == 1) {
+        return refs[code]++ == 0;
+    }
+    if (value == 0) {
+        if (refs[code] == 0) return false;
+        return --refs[code] == 0;
+    }
+    // Repeat (2) and any other value: forward only while held by someone.
+    return refs[code] > 0;
 }
 
 void DeviceManager::emit_batch(ManagedDevice& dev, const OutputBatch& batch) {
     bool kbd_dirty = false;
     bool mouse_dirty = false;
+    int write_failures = 0;
 
     for (const auto& item : batch.span()) {
         if (item.target == OutputTarget::Passthrough) {
             if (dev.passthrough.has_value()) {
-                dev.passthrough->emit(item.ev.type, item.ev.code, item.ev.value);
+                if (!dev.passthrough->emit(item.ev.type, item.ev.code, item.ev.value)) {
+                    ++write_failures;
+                }
             }
             continue;
         }
 
         if (item.ev.type == EV_SYN) {
             if (kbd_dirty) {
-                virtual_keyboard_.sync();
+                if (!virtual_keyboard_.sync()) ++write_failures;
                 kbd_dirty = false;
             }
             if (mouse_dirty) {
-                virtual_mouse_.sync();
+                if (!virtual_mouse_.sync()) ++write_failures;
                 mouse_dirty = false;
             }
             continue;
         }
 
-        if (item.ev.type == EV_KEY && is_mouse_button(item.ev.code)) {
-            virtual_mouse_.emit(item.ev.type, item.ev.code, item.ev.value);
+        const bool mouse_target =
+            item.ev.type == EV_KEY &&
+            (is_mouse_button(item.ev.code) || (item.ev.code >= BTN_MISC && item.ev.code <= BTN_TASK));
+        if (mouse_target) {
+            if (item.ev.type == EV_KEY && !filter_virtual_key(item.ev.code, item.ev.value, true)) {
+                continue;
+            }
+            if (!virtual_mouse_.emit(item.ev.type, item.ev.code, item.ev.value)) ++write_failures;
             mouse_dirty = true;
         } else {
-            virtual_keyboard_.emit(item.ev.type, item.ev.code, item.ev.value);
+            if (item.ev.type == EV_KEY && !filter_virtual_key(item.ev.code, item.ev.value, false)) {
+                continue;
+            }
+            if (!virtual_keyboard_.emit(item.ev.type, item.ev.code, item.ev.value)) ++write_failures;
             kbd_dirty = true;
         }
     }
 
-    if (kbd_dirty) {
-        virtual_keyboard_.sync();
-    }
-    if (mouse_dirty) {
-        virtual_mouse_.sync();
+    if (kbd_dirty && !virtual_keyboard_.sync()) ++write_failures;
+    if (mouse_dirty && !virtual_mouse_.sync()) ++write_failures;
+    if (write_failures > 0) {
+        log_warn("uinput write failures in batch for '{}': {}", dev.evdev.name(), write_failures);
     }
 }
 
@@ -275,7 +516,8 @@ bool DeviceManager::process_fd(int fd,
                                const FdChangeCallback& on_fd_change) {
     auto path_it = fd_to_path_.find(fd);
     if (path_it == fd_to_path_.end()) {
-        return false;
+        // Not a physical evdev fd: maybe a uinput event fd (LED mirroring, M21).
+        return process_uinput_fd(fd);
     }
     const std::string path = path_it->second;
     auto dev_it = devices_.find(path);
@@ -284,7 +526,9 @@ bool DeviceManager::process_fd(int fd,
     }
 
     ManagedDevice& dev = dev_it->second;
-    const std::string dev_name = dev.evdev.name();
+    // Name copy only when a capture/monitor consumer actually needs it (L11).
+    const std::string dev_name =
+        (on_capture || on_monitor) ? dev.evdev.name() : std::string{};
     OutputBatch batch;
 
     bool alive = dev.evdev.read_events([&](const InputEvent& ev) {
@@ -305,7 +549,10 @@ bool DeviceManager::process_fd(int fd,
         if (on_monitor && ev.type == EV_KEY) {
             std::string out_desc = describe_batch_virtual(batch);
             if (out_desc.empty()) {
-                out_desc = std::format("passthrough {}:{}", key_name_from_code(ev.code), ev.value);
+                // No virtual output: either a true passthrough or a swallowed
+                // tap repeat/release. Say so instead of mislabeling (L3).
+                out_desc = std::format("no virtual output (passthrough/swallowed) {}:{}",
+                                       key_name_from_code(ev.code), ev.value);
             }
             on_monitor(ipc::MonitorEvent{
                 dev_name,

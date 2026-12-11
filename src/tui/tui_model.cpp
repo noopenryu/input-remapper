@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <format>
 #include <map>
 #include <set>
@@ -51,18 +52,24 @@ std::expected<std::optional<uint16_t>, std::string> parse_optional_u16(
     if (trimmed.starts_with('-') || trimmed.starts_with('+')) {
         return std::unexpected(std::format("{} cannot have a sign", field_label));
     }
-    try {
-        size_t idx = 0;
-        unsigned long val = std::stoul(trimmed, &idx, 0);
-        if (idx != trimmed.size() || val > 0xFFFFUL) {
-            return std::unexpected(
-                std::format("{} must be 0..65535 or hex like 0x046d", field_label));
-        }
-        return std::optional<uint16_t>{static_cast<uint16_t>(val)};
-    } catch (const std::exception&) {
+    // Decimal unless 0x-prefixed; never octal (010 is ten) (M6).
+    int base = 10;
+    std::string_view digits(trimmed);
+    if (trimmed.starts_with("0x") || trimmed.starts_with("0X")) {
+        base = 16;
+        digits.remove_prefix(2);
+    }
+    if (digits.empty()) {
         return std::unexpected(
             std::format("{} must be 0..65535 or hex like 0x046d", field_label));
     }
+    unsigned long val = 0;
+    auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), val, base);
+    if (ec != std::errc{} || ptr != digits.data() + digits.size() || val > 0xFFFFUL) {
+        return std::unexpected(
+            std::format("{} must be 0..65535 or hex like 0x046d", field_label));
+    }
+    return std::optional<uint16_t>{static_cast<uint16_t>(val)};
 }
 
 std::vector<uint16_t> canonical_trigger(std::span<const uint16_t> codes) {
@@ -430,7 +437,10 @@ ConfigDiff TuiModel::compute_diff() const {
     std::vector<bool> new_matched(new_n, false);
     std::vector<std::pair<size_t, size_t>> pairs;
 
-    // Pass 1: exact (name, vendor_id, product_id) match.
+    auto norm_name = [](std::string_view n) { return to_lower_copy(trim_copy(n)); };
+
+    // Pass 1: exact (name, vendor_id, product_id) match, case-insensitive on
+    // the name so a case-only rename is a modification, not add+remove (L7).
     for (size_t ni = 0; ni < new_n; ++ni) {
         const auto& nd = config_.devices[ni];
         for (size_t oi = 0; oi < old_n; ++oi) {
@@ -438,7 +448,7 @@ ConfigDiff TuiModel::compute_diff() const {
                 continue;
             }
             const auto& od = saved_config_.devices[oi];
-            if (od.name == nd.name && od.vendor_id == nd.vendor_id &&
+            if (norm_name(od.name) == norm_name(nd.name) && od.vendor_id == nd.vendor_id &&
                 od.product_id == nd.product_id) {
                 old_matched[oi] = true;
                 new_matched[ni] = true;
@@ -479,10 +489,27 @@ ConfigDiff TuiModel::compute_diff() const {
         }
     }
 
-    // Pass 3: same-index positional match if counts match (handles profile renames cleanly).
+    // Pass 3: same-index positional match if counts match (handles profile
+    // renames cleanly) — but only when the pair plausibly is the same
+    // profile (same IDs or a shared trigger), so a delete+add replacement
+    // is not misclassified as a rename (L7).
     if (old_n == new_n) {
         for (size_t i = 0; i < old_n; ++i) {
-            if (!old_matched[i] && !new_matched[i]) {
+            if (old_matched[i] || new_matched[i]) {
+                continue;
+            }
+            const auto& od = saved_config_.devices[i];
+            const auto& nd = config_.devices[i];
+            bool same_ids = od.vendor_id == nd.vendor_id && od.product_id == nd.product_id;
+            bool shared_trigger = false;
+            for (const auto& nr : nd.mappings) {
+                for (const auto& orule : od.mappings) {
+                    if (canonical_trigger(nr.from) == canonical_trigger(orule.from)) {
+                        shared_trigger = true;
+                    }
+                }
+            }
+            if (same_ids || shared_trigger) {
                 old_matched[i] = true;
                 new_matched[i] = true;
                 pairs.emplace_back(i, i);
@@ -522,9 +549,16 @@ ConfigDiff TuiModel::compute_diff() const {
             auto key = canonical_trigger(nr.from);
             seen_triggers.insert(key);
             auto it = old_rules.find(key);
+            // Compare with trigger order canonicalized (matching is by sorted
+            // trigger) and description trimmed, so a pure reorder or
+            // whitespace-only description edit is not a spurious "modified" (L7).
+            auto rules_equivalent = [](const MappingRule& a, const MappingRule& b) {
+                return canonical_trigger(a.from) == canonical_trigger(b.from) && a.to == b.to &&
+                       a.mode == b.mode && trim_copy(a.description) == trim_copy(b.description);
+            };
             if (it == old_rules.end()) {
                 push(DiffKind::Added, std::format("[{}] {}", dev_label, format_rule_brief(nr)));
-            } else if (*it->second != nr) {
+            } else if (!rules_equivalent(*it->second, nr)) {
                 push(DiffKind::Modified,
                      std::format("[{}] {} (was -> {} [{}])",
                                  dev_label,

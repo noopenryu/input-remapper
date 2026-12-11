@@ -2,11 +2,14 @@
 
 #include "common/logger.hpp"
 
+#include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <optional>
 #include <filesystem>
 #include <format>
 #include <grp.h>
+#include <pwd.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -14,9 +17,76 @@
 #include <vector>
 
 namespace umr {
+namespace {
+
+constexpr size_t kMaxRxBufferBytes = 64 * 1024;
+constexpr int kMaxAcceptsPerCall = 16;
+constexpr int kMaxRecvChunksPerCall = 4;  // 4 * 4 KiB read per epoll wakeup
+
+std::optional<gid_t> input_gid() {
+    static const std::optional<gid_t> gid = []() -> std::optional<gid_t> {
+        const group* grp = ::getgrnam("input");
+        return grp != nullptr ? std::optional<gid_t>(grp->gr_gid) : std::nullopt;
+    }();
+    return gid;
+}
+
+bool probe_live_listener(const std::string& path) {
+    int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return false;
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    if (path.size() >= sizeof(addr.sun_path)) {
+        ::close(fd);
+        return false;
+    }
+    std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+    int rc = ::connect(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr));
+    int saved = errno;
+    ::close(fd);
+    if (rc == 0) return true;
+    return saved != ECONNREFUSED && saved != ENOENT && saved != ENOTSOCK;
+}
+
+}  // namespace
 
 IpcServer::~IpcServer() {
     stop();
+}
+
+bool IpcServer::peer_authorized(int fd) {
+    ucred cred{};
+    socklen_t len = sizeof(cred);
+    if (::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) {
+        // Fail closed: no credentials, no service.
+        return false;
+    }
+    if (cred.uid == 0 || cred.uid == ::geteuid() || cred.uid == ::getuid()) {
+        return true;
+    }
+    auto gid = input_gid();
+    if (!gid) {
+        return false;
+    }
+    if (cred.gid == *gid) {
+        return true;
+    }
+    const passwd* pw = ::getpwuid(cred.uid);
+    if (pw == nullptr || pw->pw_name == nullptr) {
+        return false;
+    }
+    std::vector<gid_t> groups(64);
+    int ngroups = static_cast<int>(groups.size());
+    if (::getgrouplist(pw->pw_name, cred.gid, groups.data(), &ngroups) != 0) {
+        groups.resize(static_cast<size_t>(std::max(ngroups, 0)));
+        if (::getgrouplist(pw->pw_name, cred.gid, groups.data(), &ngroups) != 0) {
+            return false;
+        }
+    }
+    for (int i = 0; i < ngroups; ++i) {
+        if (groups[static_cast<size_t>(i)] == *gid) return true;
+    }
+    return false;
 }
 
 std::expected<void, std::string> IpcServer::start(const std::string& socket_path) {
@@ -33,7 +103,20 @@ std::expected<void, std::string> IpcServer::start(const std::string& socket_path
         }
     }
 
-    ::unlink(socket_path_.c_str());
+    // Never unlink a non-socket or hijack a live instance's socket (H8).
+    struct stat lst {};
+    if (::lstat(socket_path_.c_str(), &lst) == 0) {
+        if (!S_ISSOCK(lst.st_mode)) {
+            return std::unexpected(std::format(
+                "Refusing to replace non-socket file at '{}'", socket_path_));
+        }
+        if (probe_live_listener(socket_path_)) {
+            return std::unexpected(std::format(
+                "Socket '{}' is already in use by a live daemon", socket_path_));
+        }
+        // Stale socket left by a dead instance: safe to remove.
+        ::unlink(socket_path_.c_str());
+    }
 
     int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) {
@@ -48,31 +131,79 @@ std::expected<void, std::string> IpcServer::start(const std::string& socket_path
     }
     std::memcpy(addr.sun_path, socket_path_.c_str(), socket_path_.size() + 1);
 
+    // Bind under a restrictive umask so the socket is never world-accessible
+    // in the window before chmod (H7): 0777 & ~0117 == 0660.
+    mode_t saved_umask = ::umask(0117);
+    auto fail = [&](std::string msg) {
+        ::close(fd);
+        ::umask(saved_umask);
+        return std::unexpected(std::move(msg));
+    };
+
     if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0) {
         int saved = errno;
-        ::close(fd);
-        return std::unexpected(
-            std::format("bind('{}') failed: {}", socket_path_, std::strerror(saved)));
+        return fail(std::format("bind('{}') failed: {}", socket_path_, std::strerror(saved)));
     }
-
     if (::listen(fd, 16) != 0) {
         int saved = errno;
-        ::close(fd);
-        return std::unexpected(std::format("listen() failed: {}", std::strerror(saved)));
+        return fail(std::format("listen() failed: {}", std::strerror(saved)));
     }
 
-    if (const group* grp = ::getgrnam("input"); grp != nullptr) {
-        if (::chown(socket_path_.c_str(), static_cast<uid_t>(-1), grp->gr_gid) != 0) {
-            log_debug("Could not chown socket group to 'input': {}", std::strerror(errno));
+    // Record identity so stop() only unlinks *our* socket (H8).
+    struct stat st {};
+    if (::stat(socket_path_.c_str(), &st) == 0) {
+        socket_dev_ = st.st_dev;
+        socket_ino_ = st.st_ino;
+        have_socket_inode_ = true;
+    }
+
+    if (auto gid = input_gid(); gid.has_value()) {
+        if (::chown(socket_path_.c_str(), static_cast<uid_t>(-1), *gid) != 0) {
+            int saved = errno;
+            log_warn("Could not chown socket group to 'input' (peer-credential "
+                     "checks still apply): {}",
+                     std::strerror(saved));
         }
     }
     if (::chmod(socket_path_.c_str(), 0660) != 0) {
-        log_warn("Could not chmod socket '{}' to 0660: {}", socket_path_, std::strerror(errno));
+        int saved = errno;
+        // Fail closed: an incorrectly-permissioned control socket on a root
+        // daemon is not an acceptable degraded mode.
+        ::unlink(socket_path_.c_str());
+        socket_path_.clear();
+        have_socket_inode_ = false;
+        return fail(std::format("chmod socket '{}' to 0660 failed: {}", socket_path_,
+                                std::strerror(saved)));
     }
+    // Verify the effective permissions are exactly 0660 (no group/other surprises).
+    if (::stat(socket_path_.c_str(), &st) == 0 && (st.st_mode & 0777) != 0660) {
+        ::unlink(socket_path_.c_str());
+        socket_path_.clear();
+        have_socket_inode_ = false;
+        return fail(std::format("Socket '{}' has unexpected mode {:03o} after chmod",
+                                socket_path_, static_cast<unsigned>(st.st_mode & 0777)));
+    }
+    ::umask(saved_umask);
 
     listen_fd_ = fd;
     log_info("IPC server listening on {}", socket_path_);
     return {};
+}
+
+void IpcServer::unlink_own_socket() {
+    if (socket_path_.empty()) return;
+    if (have_socket_inode_) {
+        struct stat st {};
+        if (::stat(socket_path_.c_str(), &st) != 0 || st.st_dev != socket_dev_ ||
+            st.st_ino != socket_ino_) {
+            // Path now belongs to someone else; leave it alone.
+            socket_path_.clear();
+            return;
+        }
+    }
+    ::unlink(socket_path_.c_str());
+    socket_path_.clear();
+    have_socket_inode_ = false;
 }
 
 void IpcServer::stop() {
@@ -85,14 +216,12 @@ void IpcServer::stop() {
         ::close(listen_fd_);
         listen_fd_ = -1;
     }
-    if (!socket_path_.empty()) {
-        ::unlink(socket_path_.c_str());
-        socket_path_.clear();
-    }
+    unlink_own_socket();
 }
 
 void IpcServer::accept_pending(const FdChangeCallback& on_fd_change) {
-    while (listen_fd_ >= 0) {
+    int accepted = 0;
+    while (listen_fd_ >= 0 && accepted < kMaxAcceptsPerCall) {
         int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_NONBLOCK | SOCK_CLOEXEC);
         if (cfd < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -101,12 +230,29 @@ void IpcServer::accept_pending(const FdChangeCallback& on_fd_change) {
             if (errno == EINTR) {
                 continue;
             }
+            if (errno == EMFILE || errno == ENFILE) {
+                log_warn("accept4() fd exhaustion: {}", std::strerror(errno));
+                break;
+            }
             log_warn("accept4() error: {}", std::strerror(errno));
             break;
         }
+        ++accepted;
+        if (!peer_authorized(cfd)) {
+            log_warn("Rejected IPC connection from unauthorized peer (fd={})", cfd);
+            ::close(cfd);
+            continue;
+        }
+        if (clients_.size() >= kMaxClients) {
+            log_warn("Rejected IPC connection: client cap ({}) reached", kMaxClients);
+            ::close(cfd);
+            continue;
+        }
         clients_.emplace(cfd, ClientState{cfd, {}, false, false});
-        if (on_fd_change) {
-            on_fd_change(cfd, true);
+        if (on_fd_change && !on_fd_change(cfd, true)) {
+            log_warn("Could not register client fd {} with epoll; closing it", cfd);
+            ::close(cfd);
+            clients_.erase(cfd);
         }
     }
 }
@@ -130,11 +276,9 @@ bool IpcServer::send_nonblocking(int fd, std::string_view data) {
         if (n < 0 && errno == EINTR) {
             continue;
         }
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-            // If nothing was written yet, drop the whole message cleanly; if a partial
-            // line was already written, fail so we don't corrupt protocol framing.
-            return sent == 0;
-        }
+        // EAGAIN (even with 0 bytes sent) or any other error: fail so the
+        // caller disconnects the slow/dead client instead of believing a
+        // dropped or truncated message was delivered (M12).
         return false;
     }
     return true;
@@ -149,11 +293,11 @@ void IpcServer::handle_client_read(int client_fd,
     }
 
     char buf[4096];
-    while (true) {
+    for (int chunk = 0; chunk < kMaxRecvChunksPerCall; ++chunk) {
         ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
         if (n > 0) {
             it->second.rx_buffer.append(buf, static_cast<size_t>(n));
-            if (it->second.rx_buffer.size() > 65536) {
+            if (it->second.rx_buffer.size() > kMaxRxBufferBytes) {
                 remove_client(client_fd, on_fd_change);
                 return;
             }
@@ -189,7 +333,7 @@ void IpcServer::handle_client_read(int client_fd,
         auto cmd = ipc::parse_command(line);
         std::string response;
         if (!cmd) {
-            response = std::format("ERR {}\n", cmd.error());
+            response = std::format("ERR {}\n", ipc::sanitize_field(cmd.error()));
         } else {
             response = on_command(*cmd, client_fd);
         }
@@ -232,7 +376,7 @@ bool IpcServer::has_monitoring_clients() const noexcept {
 }
 
 void IpcServer::broadcast_capture(const ipc::CaptureEvent& ev,
-                                    const FdChangeCallback& on_fd_change) {
+                                  const FdChangeCallback& on_fd_change) {
     if (!has_capturing_clients()) {
         return;
     }
@@ -249,7 +393,7 @@ void IpcServer::broadcast_capture(const ipc::CaptureEvent& ev,
 }
 
 void IpcServer::broadcast_monitor(const ipc::MonitorEvent& ev,
-                                    const FdChangeCallback& on_fd_change) {
+                                  const FdChangeCallback& on_fd_change) {
     if (!has_monitoring_clients()) {
         return;
     }

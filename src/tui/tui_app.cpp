@@ -13,10 +13,12 @@
 #include <filesystem>
 #include <format>
 #include <functional>
+#include <unistd.h>
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/event.hpp>
 #include <ftxui/component/screen_interactive.hpp>
 #include <ftxui/dom/elements.hpp>
+#include <ftxui/screen/terminal.hpp>
 #include <print>
 #include <string>
 #include <vector>
@@ -66,6 +68,10 @@ enum class BtnTone {
 struct TuiUiState {
     TuiModel model;
     std::string config_path;
+    // Disk stamp of the config file as last loaded/saved by us; a mismatch
+    // at save time means external edits would be silently overwritten (M28).
+    std::filesystem::file_time_type config_disk_stamp{};
+    bool config_stamp_valid{false};
     ActivePane active_pane{ActivePane::Devices};
 
     std::string status_text{"Ready"};
@@ -149,6 +155,40 @@ struct TuiUiState {
     bool monitor_frozen{false};
     std::deque<std::string> monitor_lines;
 };
+
+bool refresh_disk_stamp(TuiUiState& st) {
+    std::error_code ec;
+    auto t = std::filesystem::last_write_time(st.config_path, ec);
+    if (ec) {
+        st.config_stamp_valid = false;
+        return false;
+    }
+    st.config_disk_stamp = t;
+    st.config_stamp_valid = true;
+    return true;
+}
+
+bool disk_changed_externally(const TuiUiState& st) {
+    if (!st.config_stamp_valid) {
+        return false;
+    }
+    std::error_code ec;
+    auto t = std::filesystem::last_write_time(st.config_path, ec);
+    if (ec) {
+        return true;  // file appeared/disappeared since load
+    }
+    return t != st.config_disk_stamp;
+}
+
+// FTXUI input cursors are positioned by codepoint, not byte (L10): a
+// multibyte device name/description would otherwise misplace the cursor.
+int utf8_cursor_end(std::string_view sv) {
+    int count = 0;
+    for (unsigned char c : sv) {
+        if ((c & 0xC0) != 0x80) ++count;
+    }
+    return count;
+}
 
 void set_status(TuiUiState& st, StatusTone tone, std::string msg) {
     st.status_tone = tone;
@@ -234,8 +274,8 @@ void rebuild_detected_labels(TuiUiState& st) {
     if (st.detected_labels.empty()) {
         st.selected_detected = 0;
     } else {
-        st.selected_detected =
-            std::clamp(st.selected_detected, 0, static_cast<int>(st.detected_labels.size()) - 1);
+        st.selected_detected = std::clamp(
+            st.selected_detected, 0, static_cast<int>(st.detected_labels.size()) - 1);
     }
 }
 
@@ -382,6 +422,11 @@ int run_tui(const TuiOptions& opts) {
             std::format("New config (will create '{}' on save)", opts.config_path);
     }
 
+    if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO)) {
+        std::println(stderr, "Error: the TUI requires a TTY on stdin/stdout.");
+        return 1;
+    }
+
     if (initial_config.wayland_only && !opts.ignore_wayland_check && !is_wayland_session()) {
         std::println(stderr,
                      "ubuntu-mouse-remap is configured for Wayland only (WAYLAND_DISPLAY / "
@@ -392,6 +437,7 @@ int run_tui(const TuiOptions& opts) {
     TuiUiState st;
     st.model = TuiModel(std::move(initial_config));
     st.config_path = opts.config_path;
+    refresh_disk_stamp(st);
     st.status_text = std::move(initial_status);
     st.status_tone = initial_tone;
 
@@ -525,10 +571,10 @@ int run_tui(const TuiOptions& opts) {
                     } else if (step.kind == CaptureStepKind::Completed) {
                         if (st.capture.target_to()) {
                             st.form_to = std::move(step.text);
-                            st.form_to_cursor = static_cast<int>(st.form_to.size());
+                            st.form_to_cursor = utf8_cursor_end(st.form_to);
                         } else {
                             st.form_from = std::move(step.text);
-                            st.form_from_cursor = static_cast<int>(st.form_from.size());
+                            st.form_from_cursor = utf8_cursor_end(st.form_from);
                         }
                         st.capture_hint.clear();
                         stream.stop();
@@ -647,9 +693,9 @@ int run_tui(const TuiOptions& opts) {
         st.form_from = std::string(p.from);
         st.form_to = std::string(p.to);
         st.form_desc = std::string(p.description);
-        st.form_from_cursor = static_cast<int>(st.form_from.size());
-        st.form_to_cursor = static_cast<int>(st.form_to.size());
-        st.form_desc_cursor = static_cast<int>(st.form_desc.size());
+        st.form_from_cursor = utf8_cursor_end(st.form_from);
+        st.form_to_cursor = utf8_cursor_end(st.form_to);
+        st.form_desc_cursor = utf8_cursor_end(st.form_desc);
         st.form_mode = (p.mode == TriggerMode::Tap) ? 1 : 0;
         st.form_error.clear();
         set_modal(ModalKind::EditMapping);
@@ -789,14 +835,39 @@ int run_tui(const TuiOptions& opts) {
 
     // --- Shared Save & Apply helper ---
     auto perform_save_and_reload = [&]() -> bool {
+        if (disk_changed_externally(st)) {
+            st.save_modal_error =
+                "Config file changed on disk since it was loaded; refusing to "
+                "overwrite external edits. Press 'r' (with no unsaved changes) "
+                "to reload it, or revert your changes.";
+            set_status(st, StatusTone::Error, st.save_modal_error);
+            return false;
+        }
         if (auto saved = save_config_atomic(st.config_path, st.model.config()); !saved) {
             st.save_modal_error = std::format("Save failed: {}", saved.error());
             set_status(st, StatusTone::Error, st.save_modal_error);
             return false;
         }
+        refresh_disk_stamp(st);
         st.model.mark_saved();
+        // Recheck connectivity now (M28): a cached "offline" from startup
+        // must not skip the reload if the daemon started in the meantime.
+        refresh_daemon_state(st, client);
+        const bool same_path_as_daemon =
+            std::filesystem::absolute(st.config_path).lexically_normal() ==
+            std::filesystem::absolute(st.daemon_status.config_path).lexically_normal();
+        if (st.daemon_connected && !same_path_as_daemon) {
+            st.daemon_reload_pending = true;
+            st.save_modal_error = std::format(
+                "File saved, but the daemon uses a different config path ('{}'); "
+                "reload skipped.",
+                st.daemon_status.config_path);
+            set_status(st, StatusTone::Warning, st.save_modal_error);
+            sync_labels();
+            return false;
+        }
         if (st.daemon_connected) {
-            if (auto rel = client.reload(st.config_path); !rel) {
+            if (auto rel = client.reload(""); !rel) {
                 // File is saved (model is clean vs disk) but the daemon is
                 // still running the old config; track that divergence apart
                 // from is_dirty() so it stays visible after the modal closes.
@@ -1134,9 +1205,9 @@ int run_tui(const TuiOptions& opts) {
         st.form_from = format_key_combo(rule->from);
         st.form_to = format_key_combo(rule->to);
         st.form_desc = rule->description;
-        st.form_from_cursor = static_cast<int>(st.form_from.size());
-        st.form_to_cursor = static_cast<int>(st.form_to.size());
-        st.form_desc_cursor = static_cast<int>(st.form_desc.size());
+        st.form_from_cursor = utf8_cursor_end(st.form_from);
+        st.form_to_cursor = utf8_cursor_end(st.form_to);
+        st.form_desc_cursor = utf8_cursor_end(st.form_desc);
         st.form_mode = (rule->mode == TriggerMode::Tap) ? 1 : 0;
         st.form_error.clear();
         set_modal(ModalKind::EditMapping);
@@ -1172,9 +1243,9 @@ int run_tui(const TuiOptions& opts) {
         st.dev_form_name = dev->name;
         st.dev_form_vid = dev->vendor_id ? std::format("0x{:04x}", *dev->vendor_id) : "";
         st.dev_form_pid = dev->product_id ? std::format("0x{:04x}", *dev->product_id) : "";
-        st.dev_name_cursor = static_cast<int>(st.dev_form_name.size());
-        st.dev_vid_cursor = static_cast<int>(st.dev_form_vid.size());
-        st.dev_pid_cursor = static_cast<int>(st.dev_form_pid.size());
+        st.dev_name_cursor = utf8_cursor_end(st.dev_form_name);
+        st.dev_vid_cursor = utf8_cursor_end(st.dev_form_vid);
+        st.dev_pid_cursor = utf8_cursor_end(st.dev_form_pid);
         st.dev_form_error.clear();
         set_modal(ModalKind::EditDevice);
         chk_dev_enabled->TakeFocus();
@@ -1196,7 +1267,7 @@ int run_tui(const TuiOptions& opts) {
 
     auto open_settings = [&] {
         st.settings_timeout_str = std::format("{}", st.model.config().grab_timeout_ms);
-        st.settings_timeout_cursor = static_cast<int>(st.settings_timeout_str.size());
+        st.settings_timeout_cursor = utf8_cursor_end(st.settings_timeout_str);
         st.settings_wayland_only = st.model.config().wayland_only;
         st.settings_error.clear();
         set_modal(ModalKind::Settings);
@@ -1284,6 +1355,16 @@ int run_tui(const TuiOptions& opts) {
 
         active_modal_idx = modal_to_tab_index(st.modal);
 
+        // Responsive sizing (L16): clamp modal/pane widths to the actual
+        // terminal so nothing is cropped off-screen on small terminals.
+        const int term_width = std::max(ftxui::Terminal::Size().dimx, 0);
+        auto fit_width = [&](int want) {
+            return std::min(want, std::max(8, term_width - 2));
+        };
+        const int left_width = term_width < 70
+                                     ? std::max(16, std::min(fit_width(36), term_width / 3))
+                                     : 36;
+
         // --- Header ---
         Element daemon_badge;
         if (!st.daemon_connected) {
@@ -1339,7 +1420,7 @@ int run_tui(const TuiOptions& opts) {
                               dev_body | reflect(st.devices_box),
                           }) |
                           borderStyled(ROUNDED, dev_focused ? Color::Cyan : Color::GrayDark) |
-                          size(WIDTH, EQUAL, 36);
+                          size(WIDTH, EQUAL, left_width);
 
         // --- Right Pane: [2] Mappings + Details Inspector ---
         const bool map_focused = (st.active_pane == ActivePane::Mappings);
@@ -1556,7 +1637,7 @@ int run_tui(const TuiOptions& opts) {
                           btn_map_cancel->Render()}),
                 }) |
                 borderStyled(ROUNDED, Color::Cyan) | clear_under |
-                size(WIDTH, GREATER_THAN, 72) | center;
+                size(WIDTH, GREATER_THAN, fit_width(72)) | center;
             return dbox({base, modal_box});
         }
 
@@ -1572,7 +1653,7 @@ int run_tui(const TuiOptions& opts) {
                     hbox({btn_preset_apply->Render(), filler(), btn_preset_back->Render()}),
                 }) |
                 borderStyled(ROUNDED, Color::Cyan) | clear_under |
-                size(WIDTH, GREATER_THAN, 74) | center;
+                size(WIDTH, GREATER_THAN, fit_width(74)) | center;
             return dbox({base, modal_box});
         }
 
@@ -1609,7 +1690,7 @@ int run_tui(const TuiOptions& opts) {
                     hbox({btn_add_custom->Render(), filler(), btn_add_dev_cancel->Render()}),
                 }) |
                 borderStyled(ROUNDED, Color::Cyan) | clear_under |
-                size(WIDTH, GREATER_THAN, 70) | center;
+                size(WIDTH, GREATER_THAN, fit_width(70)) | center;
             return dbox({base, modal_box});
         }
 
@@ -1639,7 +1720,7 @@ int run_tui(const TuiOptions& opts) {
                     hbox({btn_edit_dev_save->Render(), filler(), btn_edit_dev_cancel->Render()}),
                 }) |
                 borderStyled(ROUNDED, Color::Cyan) | clear_under |
-                size(WIDTH, GREATER_THAN, 64) | center;
+                size(WIDTH, GREATER_THAN, fit_width(64)) | center;
             return dbox({base, modal_box});
         }
 
@@ -1659,7 +1740,7 @@ int run_tui(const TuiOptions& opts) {
                     hbox({btn_confirm_cancel->Render(), filler(), btn_confirm_ok->Render()}),
                 }) |
                 borderStyled(ROUNDED, border_col) | clear_under |
-                size(WIDTH, GREATER_THAN, 60) | center;
+                size(WIDTH, GREATER_THAN, fit_width(60)) | center;
             return dbox({base, modal_box});
         }
 
@@ -1718,7 +1799,7 @@ int run_tui(const TuiOptions& opts) {
                           filler(), btn_save_cancel->Render()}),
                 }) |
                 borderStyled(ROUNDED, Color::Cyan) | clear_under |
-                size(WIDTH, GREATER_THAN, 70) | center;
+                size(WIDTH, GREATER_THAN, fit_width(70)) | center;
             return dbox({base, modal_box});
         }
 
@@ -1746,7 +1827,7 @@ int run_tui(const TuiOptions& opts) {
                           btn_quit_discard->Render()}),
                 }) |
                 borderStyled(ROUNDED, Color::Yellow) | clear_under |
-                size(WIDTH, GREATER_THAN, 64) | center;
+                size(WIDTH, GREATER_THAN, fit_width(64)) | center;
             return dbox({base, modal_box});
         }
 
@@ -1775,7 +1856,7 @@ int run_tui(const TuiOptions& opts) {
                           filler(), btn_settings_cancel->Render()}),
                 }) |
                 borderStyled(ROUNDED, Color::Cyan) | clear_under |
-                size(WIDTH, GREATER_THAN, 66) | center;
+                size(WIDTH, GREATER_THAN, fit_width(66)) | center;
             return dbox({base, modal_box});
         }
 
@@ -1808,7 +1889,7 @@ int run_tui(const TuiOptions& opts) {
                           btn_mon_close->Render()}),
                 }) |
                 borderStyled(ROUNDED, Color::Cyan) | clear_under |
-                size(WIDTH, GREATER_THAN, 74) | center;
+                size(WIDTH, GREATER_THAN, fit_width(74)) | center;
             return dbox({base, modal_box});
         }
 
@@ -1850,7 +1931,7 @@ int run_tui(const TuiOptions& opts) {
                     hbox({filler(), btn_help_close->Render()}),
                 }) |
                 borderStyled(ROUNDED, Color::Cyan) | clear_under |
-                size(WIDTH, GREATER_THAN, 76) | center;
+                size(WIDTH, GREATER_THAN, fit_width(76)) | center;
             return dbox({base, modal_box});
         }
 
@@ -1879,8 +1960,12 @@ int run_tui(const TuiOptions& opts) {
             if (ev == Event::Special("\x03")) {
                 stop_capture();
                 stop_monitor();
-                if ((st.model.is_dirty() || st.daemon_reload_pending) &&
-                    st.modal != ModalKind::UnsavedQuit) {
+                if (st.modal == ModalKind::UnsavedQuit) {
+                    // Already asking about unsaved changes: another Ctrl-C
+                    // must not silently discard them (L6). Esc cancels.
+                    return true;
+                }
+                if (st.model.is_dirty() || st.daemon_reload_pending) {
                     open_unsaved_quit();
                 } else {
                     request_exit();
@@ -2076,8 +2161,23 @@ int run_tui(const TuiOptions& opts) {
         }
         if (ev == Event::Character('r')) {
             refresh_daemon_state(st, client);
+            std::string note = "Refreshed daemon & hardware status";
+            if (!st.model.is_dirty()) {
+                // Clean model: pick up external edits (M28) instead of
+                // silently keeping the stale in-memory copy until save.
+                if (auto loaded = load_config(st.config_path); loaded) {
+                    if (*loaded != st.model.config()) {
+                        st.model = TuiModel(std::move(*loaded));
+                        note = "Refreshed, and reloaded config from disk";
+                    }
+                    refresh_disk_stamp(st);
+                }
+            } else if (disk_changed_externally(st)) {
+                note = "Refreshed daemon status (config changed on disk; "
+                       "resolve unsaved changes before saving over it)";
+            }
             sync_labels();
-            set_status(st, StatusTone::Info, "Refreshed daemon & hardware status");
+            set_status(st, StatusTone::Info, note);
             return true;
         }
         if (ev == Event::Character('?') || ev == Event::F1) {

@@ -7,6 +7,10 @@
 #include <print>
 #include <string_view>
 
+#ifndef UMR_VERSION
+#define UMR_VERSION "0.1.0"
+#endif
+
 namespace umr {
 namespace {
 
@@ -22,6 +26,10 @@ void print_help() {
         "  validate <path>            Validate a YAML configuration file\n"
         "  pause                      Pause active remapping\n"
         "  resume                     Resume active remapping\n\n"
+        "Options may appear before or after the command (--config/--socket\n"
+        "also accept the --config=<path> form). For `reload`, --config is only\n"
+        "forwarded if it names the daemon's currently configured file; the\n"
+        "daemon rejects any other path.\n\n"
         "Options:\n"
         "  --config <path>            Config file path (default: {})\n"
         "  --socket <path>            Daemon IPC socket path (default: {})\n"
@@ -31,52 +39,88 @@ void print_help() {
         kDefaultConfigPath, kDefaultSocketPath);
 }
 
+bool starts_option(std::string_view s) { return s.size() > 1 && s.front() == '-'; }
+
 }  // namespace
 
 int run_cli(const std::vector<std::string>& args) {
     std::string command = "tui";
+    bool have_command = false;
     std::string config_path(kDefaultConfigPath);
     std::string socket_path(kDefaultSocketPath);
     std::string positional;
     bool ignore_wayland = false;
     bool has_config_flag = false;
 
-    size_t i = 0;
-    if (!args.empty() && !args[0].starts_with('-')) {
-        command = args[0];
-        i = 1;
-    }
+    auto take_value = [&](size_t& i, std::string_view flag) -> std::expected<std::string, std::string> {
+        const std::string& arg = args[i];
+        if (arg.starts_with(std::format("{}=", flag))) {
+            std::string v = arg.substr(flag.size() + 1);
+            if (v.empty()) return std::unexpected(std::format("{} requires a non-empty value", flag));
+            return v;
+        }
+        if (i + 1 >= args.size() || starts_option(args[i + 1])) {
+            return std::unexpected(std::format("{} requires a value", flag));
+        }
+        return args[++i];
+    };
 
-    for (; i < args.size(); ++i) {
+    for (size_t i = 0; i < args.size(); ++i) {
         const std::string& arg = args[i];
         if (arg == "-h" || arg == "--help") {
             print_help();
             return 0;
         }
         if (arg == "--version") {
-            std::println("ubuntu-mouse-remap 0.1.0");
+            std::println("ubuntu-mouse-remap {}", UMR_VERSION);
             return 0;
         }
         if (arg == "--ignore-wayland-check") {
             ignore_wayland = true;
-        } else if (arg == "--config" && i + 1 < args.size()) {
-            config_path = args[++i];
+        } else if (arg == "--config" || arg.starts_with("--config=")) {
+            auto v = take_value(i, "--config");
+            if (!v) { std::println(stderr, "Error: {}", v.error()); return 1; }
+            config_path = *v;
             has_config_flag = true;
-        } else if (arg == "--socket" && i + 1 < args.size()) {
-            socket_path = args[++i];
-        } else if (!arg.starts_with('-') && positional.empty()) {
-            positional = arg;
+        } else if (arg == "--socket" || arg.starts_with("--socket=")) {
+            auto v = take_value(i, "--socket");
+            if (!v) { std::println(stderr, "Error: {}", v.error()); return 1; }
+            socket_path = *v;
+        } else if (!starts_option(arg)) {
+            if (!have_command) {
+                command = arg;
+                have_command = true;
+            } else if (positional.empty()) {
+                positional = arg;
+            } else {
+                std::println(stderr, "Error: unexpected extra argument '{}'", arg);
+                return 1;
+            }
         } else {
             std::println(stderr, "Unknown or incomplete argument: {}", arg);
             return 1;
         }
     }
 
+    if (!have_command) {
+        command = "tui";
+    }
+
     if (command == "tui") {
+        if (!positional.empty()) {
+            std::println(stderr, "Error: 'tui' takes no positional argument");
+            return 1;
+        }
         return run_tui(TuiOptions{config_path, socket_path, ignore_wayland});
     }
 
     if (command == "validate") {
+        // An explicit positional and --config disagreeing is ambiguous: reject.
+        if (!positional.empty() && has_config_flag && positional != config_path) {
+            std::println(stderr, "Error: both positional path '{}' and --config '{}' given",
+                         positional, config_path);
+            return 1;
+        }
         std::string target = positional.empty() ? config_path : positional;
         auto res = load_config(target);
         if (!res) {
@@ -90,6 +134,11 @@ int run_cli(const std::vector<std::string>& args) {
         std::println("VALID '{}': {} device profile(s), {} mapping(s)",
                      target, res->devices.size(), rule_total);
         return 0;
+    }
+
+    if (!positional.empty()) {
+        std::println(stderr, "Error: command '{}' takes no positional argument", command);
+        return 1;
     }
 
     IpcClient client(socket_path);

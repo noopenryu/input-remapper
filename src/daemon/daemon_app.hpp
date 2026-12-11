@@ -46,8 +46,10 @@ private:
     int udev_fd_{-1};
     bool running_{false};
     std::chrono::steady_clock::time_point started_at_{};
+    std::chrono::steady_clock::time_point last_reload_{};
+    bool have_last_reload_{false};
 
-    void epoll_update(int fd, bool add);
+    bool epoll_update(int fd, bool add);
     void load_initial_config();
     std::expected<void, std::string> reload_config(const std::string& path_override = {});
     std::string handle_ipc_command(const ipc::Command& cmd, int client_fd);

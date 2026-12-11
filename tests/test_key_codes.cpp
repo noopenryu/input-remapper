@@ -29,6 +29,22 @@ TEST_CASE("parse_key_combo_string and format_key_combo round-trip", "[key_codes]
     REQUIRE_FALSE(umr::parse_key_combo_string("   ").has_value());
 }
 
+TEST_CASE("combo parsing is strict about separators and duplicates (review M7/M8)", "[key_codes]") {
+    REQUIRE_FALSE(umr::parse_key_combo_string("KEY_A + ").has_value());
+    REQUIRE_FALSE(umr::parse_key_combo_string("KEY_A,").has_value());
+    REQUIRE_FALSE(umr::parse_key_combo_string("KEY_A + KEY_A").has_value());
+    REQUIRE_FALSE(umr::parse_key_combo_string("KEY_A++KEY_B").has_value());
+    REQUIRE_FALSE(umr::parse_key_combo_string("+KEY_A").has_value());
+    REQUIRE_FALSE(umr::parse_key_combo_string("").has_value());
+
+    // Embedded NUL must not truncate to a valid prefix.
+    std::string with_nul("KEY_A");
+    with_nul.push_back('\0');
+    with_nul += "junk";
+    REQUIRE_FALSE(umr::key_code_from_name(with_nul).has_value());
+    REQUIRE_FALSE(umr::parse_key_combo_string(with_nul).has_value());
+}
+
 TEST_CASE("modifier and mouse button classification", "[key_codes]") {
     REQUIRE(umr::is_modifier_key(KEY_LEFTCTRL));
     REQUIRE(umr::is_modifier_key(KEY_RIGHTALT));

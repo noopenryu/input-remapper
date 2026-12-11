@@ -2,9 +2,12 @@
 
 #include "common/logger.hpp"
 
+#include <cerrno>
 #include <cstring>
+#include <fcntl.h>
 #include <format>
 #include <linux/input.h>
+#include <unistd.h>
 #include <utility>
 
 namespace umr {
@@ -98,6 +101,11 @@ std::expected<UinputDevice, std::string> UinputDevice::create_passthrough(const 
     copy_event_codes(raw, tmpl, EV_LED, LED_MAX);
     copy_event_codes(raw, tmpl, EV_SW, SW_MAX);
     copy_event_codes(raw, tmpl, EV_REP, REP_MAX);
+    // Force-feedback / power / sound capabilities must survive the
+    // passthrough or rumble and special keys are lost through the daemon (M21).
+    copy_event_codes(raw, tmpl, EV_FF, FF_MAX);
+    copy_event_codes(raw, tmpl, EV_PWR, KEY_MAX);
+    copy_event_codes(raw, tmpl, EV_SND, SND_MAX);
 
     libevdev_uinput* uidev = nullptr;
     int rc = libevdev_uinput_create_from_device(tmpl, LIBEVDEV_UINPUT_OPEN_MANAGED, &uidev);
@@ -129,11 +137,11 @@ std::expected<UinputDevice, std::string> UinputDevice::create_virtual_keyboard()
     libevdev_enable_event_type(tmpl, EV_SYN);
     libevdev_enable_event_type(tmpl, EV_KEY);
 
-    for (unsigned int code = KEY_ESC; code <= KEY_MAX; ++code) {
-        // Keep mouse buttons on the dedicated virtual mouse so udev/libinput classifies cleanly.
-        if (code >= BTN_MISC && code <= BTN_TASK) {
-            continue;
-        }
+    for (unsigned int code = KEY_RESERVED; code <= KEY_MAX; ++code) {
+        // Enable every named code (incl. KEY_RESERVED and the BTN_MISC range)
+        // so no config-legal output is routed to a device lacking it (M20).
+        // Routing still sends BTN_* outputs to the virtual mouse; having the
+        // capabilities here too is harmless.
         if (libevdev_event_code_get_name(EV_KEY, code) != nullptr) {
             libevdev_enable_event_code(tmpl, EV_KEY, code, nullptr);
         }
@@ -168,7 +176,7 @@ std::expected<UinputDevice, std::string> UinputDevice::create_virtual_mouse() {
 
     libevdev_enable_event_type(tmpl, EV_SYN);
     libevdev_enable_event_type(tmpl, EV_KEY);
-    for (unsigned int code = BTN_LEFT; code <= BTN_TASK; ++code) {
+    for (unsigned int code = BTN_MISC; code <= BTN_TASK; ++code) {
         libevdev_enable_event_code(tmpl, EV_KEY, code, nullptr);
     }
 
@@ -193,14 +201,46 @@ std::expected<UinputDevice, std::string> UinputDevice::create_virtual_mouse() {
     return out;
 }
 
-void UinputDevice::emit(uint16_t type, uint16_t code, int32_t value) noexcept {
-    if (uidev_ != nullptr) {
-        libevdev_uinput_write_event(uidev_, type, code, value);
+bool UinputDevice::emit(uint16_t type, uint16_t code, int32_t value) noexcept {
+    if (uidev_ == nullptr) {
+        return false;
     }
+    return libevdev_uinput_write_event(uidev_, type, code, value) >= 0;
 }
 
-void UinputDevice::sync() noexcept {
-    emit(EV_SYN, SYN_REPORT, 0);
+bool UinputDevice::sync() noexcept {
+    return emit(EV_SYN, SYN_REPORT, 0);
+}
+
+int UinputDevice::event_fd() const noexcept {
+    return uidev_ != nullptr ? libevdev_uinput_get_fd(uidev_) : -1;
+}
+
+bool UinputDevice::enable_event_reading() noexcept {
+    int fd = event_fd();
+    if (fd < 0) return false;
+    int flags = ::fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return false;
+    return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+bool UinputDevice::read_kernel_event(InputEvent& out) noexcept {
+    int fd = event_fd();
+    if (fd < 0) return false;
+    input_event ev{};
+    size_t got = 0;
+    char* buf = reinterpret_cast<char*>(&ev);
+    while (got < sizeof(ev)) {
+        ssize_t n = ::read(fd, buf + got, sizeof(ev) - got);
+        if (n > 0) {
+            got += static_cast<size_t>(n);
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return false;  // EAGAIN (nothing pending), EOF, or error
+    }
+    out = InputEvent{ev.type, ev.code, ev.value};
+    return true;
 }
 
 std::string UinputDevice::devnode() const {

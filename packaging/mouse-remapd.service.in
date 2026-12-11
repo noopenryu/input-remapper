@@ -5,18 +5,35 @@ Wants=systemd-udevd.service
 
 [Service]
 Type=notify
-ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/mouse-remapd --config /etc/ubuntu-mouse-remap/config.yaml
+ExecStart=@UMR_UNIT_BINDIR@/mouse-remapd --config /etc/ubuntu-mouse-remap/config.yaml
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
-RuntimeDirectory=ubuntu-mouse-remap
-RuntimeDirectoryMode=0755
-CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_CHOWN
+# Dedicated unprivileged user (created by postinst); input-group membership
+# grants /dev/input + /dev/uinput access without running as root (H10).
+User=ubuntu-mouse-remap
+SupplementaryGroups=input
+AmbientCapabilities=CAP_CHOWN
+CapabilityBoundingSet=CAP_CHOWN
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectHome=read-only
 ProtectSystem=strict
-ReadWritePaths=/etc/ubuntu-mouse-remap /run/ubuntu-mouse-remap /dev/input /dev/uinput
+ReadWritePaths=+/dev/uinput +/dev/input /run/ubuntu-mouse-remap
+RuntimeDirectory=ubuntu-mouse-remap
+RuntimeDirectoryMode=0751
+# Hardening (B13). AF_NETLINK is for udev/libudev; AF_UNIX for IPC/sd_notify.
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+DeviceAllow=/dev/input/event* rwm /dev/uinput rwm
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target
