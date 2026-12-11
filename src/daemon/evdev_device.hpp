@@ -8,7 +8,7 @@
 #include <string>
 #include <vector>
 
-namespace umr {
+namespace input_remapper {
 
 /// RAII wrapper around a non-blocking /dev/input/event* file descriptor and libevdev handle.
 class EvdevDevice {
@@ -115,4 +115,4 @@ bool EvdevDevice::read_events(Callback&& cb) {
     }
 }
 
-}  // namespace umr
+}  // namespace input_remapper

@@ -7,7 +7,7 @@
 #include <libevdev/libevdev.h>
 #include <linux/input-event-codes.h>
 
-namespace umr {
+namespace input_remapper {
 namespace {
 
 struct KeyAlias {
@@ -201,4 +201,4 @@ std::expected<std::vector<uint16_t>, std::string> parse_key_combo_string(std::st
     return result;
 }
 
-}  // namespace umr
+}  // namespace input_remapper

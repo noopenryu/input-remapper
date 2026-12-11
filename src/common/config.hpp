@@ -8,10 +8,10 @@
 #include <string_view>
 #include <vector>
 
-namespace umr {
+namespace input_remapper {
 
-inline constexpr std::string_view kDefaultConfigPath = "/etc/ubuntu-mouse-remap/config.yaml";
-inline constexpr std::string_view kDefaultSocketPath = "/run/ubuntu-mouse-remap/daemon.sock";
+inline constexpr std::string_view kDefaultConfigPath = "/etc/input-remapper/config.yaml";
+inline constexpr std::string_view kDefaultSocketPath = "/run/input-remapper/daemon.sock";
 
 enum class TriggerMode : uint8_t {
     Hold = 0,
@@ -65,4 +65,4 @@ std::expected<void, std::string> validate_config(const AppConfig& cfg);
 /// Helper to convert TriggerMode to string ("hold" or "tap").
 std::string_view trigger_mode_to_string(TriggerMode mode);
 
-}  // namespace umr
+}  // namespace input_remapper

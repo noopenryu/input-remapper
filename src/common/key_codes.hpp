@@ -8,7 +8,7 @@
 #include <string_view>
 #include <vector>
 
-namespace umr {
+namespace input_remapper {
 
 /// Resolves a key or mouse button name (including ergonomic aliases like CTRL, SUPER, MOUSE_SIDE)
 /// into a Linux EV_KEY event code.
@@ -29,4 +29,4 @@ std::string format_key_combo(std::span<const uint16_t> codes);
 /// Parses a key or combination string ("BTN_SIDE", "CTRL + C", "KEY_LEFTALT, KEY_LEFT").
 std::expected<std::vector<uint16_t>, std::string> parse_key_combo_string(std::string_view text);
 
-}  // namespace umr
+}  // namespace input_remapper

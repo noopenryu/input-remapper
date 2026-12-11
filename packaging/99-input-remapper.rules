@@ -1,0 +1,2 @@
+# Allow the 'input' group (and input-remapperd daemon) access to /dev/uinput
+KERNEL=="uinput", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"

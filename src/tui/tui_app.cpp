@@ -23,7 +23,7 @@
 #include <string>
 #include <vector>
 
-namespace umr {
+namespace input_remapper {
 namespace {
 
 enum class ActivePane {
@@ -429,7 +429,7 @@ int run_tui(const TuiOptions& opts) {
 
     if (initial_config.wayland_only && !opts.ignore_wayland_check && !is_wayland_session()) {
         std::println(stderr,
-                     "ubuntu-mouse-remap is configured for Wayland only (WAYLAND_DISPLAY / "
+                     "input-remapper is configured for Wayland only (WAYLAND_DISPLAY / "
                      "XDG_SESSION_TYPE=wayland not detected). Pass --ignore-wayland-check to override.");
         return 1;
     }
@@ -1389,7 +1389,7 @@ int run_tui(const TuiOptions& opts) {
         }
 
         auto header = hbox({
-            text(" ubuntu-mouse-remap ") | bold | color(Color::Cyan),
+            text(" input-remapper ") | bold | color(Color::Cyan),
             text("│") | dim,
             daemon_badge,
             filler(),
@@ -2196,4 +2196,4 @@ int run_tui(const TuiOptions& opts) {
     return 0;
 }
 
-}  // namespace umr
+}  // namespace input_remapper

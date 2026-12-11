@@ -45,5 +45,5 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         args.emplace_back(argv[i]);
     }
-    return umr::run_cli(args);
+    return input_remapper::run_cli(args);
 }

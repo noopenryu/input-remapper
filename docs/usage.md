@@ -1,21 +1,21 @@
 # Usage
 
-## CLI (`mouse-remap`)
+## CLI (`input-remapper`)
 
 ```bash
-mouse-remap                      # TUI (default)
-mouse-remap --config ./my.yaml   # TUI/CLI against a specific config
-mouse-remap validate config.yaml
-mouse-remap devices              # devices seen by the daemon
-mouse-remap status               # paused/active, uptime, counters
-mouse-remap reload               # hot-reload daemon config
-mouse-remap pause | resume       # bypass / re-enable remapping
-mouse-remap --help               # all options (--socket, --ignore-wayland-check)
+input-remapper                      # TUI (default)
+input-remapper --config ./my.yaml   # TUI/CLI against a specific config
+input-remapper validate config.yaml
+input-remapper devices              # devices seen by the daemon
+input-remapper status               # paused/active, uptime, counters
+input-remapper reload               # hot-reload daemon config
+input-remapper pause | resume       # bypass / re-enable remapping
+input-remapper --help               # all options (--socket, --ignore-wayland-check)
 ```
 
-`devices`, `status`, `reload`, `pause`, `resume` talk to the daemon over `/run/ubuntu-mouse-remap/daemon.sock` (`--socket` to override); `validate` is offline. Options may come before or after the command (`mouse-remap status --socket <path>`).
+`devices`, `status`, `reload`, `pause`, `resume` talk to the daemon over `/run/input-remapper/daemon.sock` (`--socket` to override); `validate` is offline. Options may come before or after the command (`input-remapper status --socket <path>`).
 
-`reload` re-reads the daemon's configured config file. `--config` on `reload` is only accepted when it names that same file — the daemon refuses arbitrary paths over IPC and never repoints itself at a new path. Daemon flags: `mouse-remapd --config/--socket/--foreground/--verbose/--version`.
+`reload` re-reads the daemon's configured config file. `--config` on `reload` is only accepted when it names that same file — the daemon refuses arbitrary paths over IPC and never repoints itself at a new path. Daemon flags: `input-remapperd --config/--socket/--foreground/--verbose/--version`.
 
 ## TUI keybindings
 

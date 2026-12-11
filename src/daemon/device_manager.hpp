@@ -18,7 +18,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace umr {
+namespace input_remapper {
 
 struct ManagedDevice {
     EvdevDevice evdev;
@@ -155,4 +155,4 @@ private:
     static const DeviceProfile* match_profile(const EvdevDevice& dev, const AppConfig& cfg);
 };
 
-}  // namespace umr
+}  // namespace input_remapper

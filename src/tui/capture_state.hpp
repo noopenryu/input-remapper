@@ -9,7 +9,7 @@
 #include <utility>
 #include <vector>
 
-namespace umr {
+namespace input_remapper {
 
 enum class CaptureStepKind {
     Ignored,
@@ -115,4 +115,4 @@ private:
     std::string pinned_device_;
 };
 
-}  // namespace umr
+}  // namespace input_remapper

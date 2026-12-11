@@ -30,7 +30,7 @@ class TempSocketPath {
 public:
     TempSocketPath() {
         static std::atomic<uint64_t> counter{0};
-        path_ = std::format("/tmp/umr_stream_test_{}_{}.sock",
+        path_ = std::format("/tmp/input_remapper_stream_test_{}_{}.sock",
                             ::getpid(), counter.fetch_add(1, std::memory_order_relaxed));
         ::unlink(path_.c_str());
     }
@@ -110,7 +110,7 @@ private:
 
 TEST_CASE("CaptureRecorder handles mouse buttons, chords, stray releases, and cancellation",
           "[capture]") {
-    umr::CaptureRecorder rec;
+    input_remapper::CaptureRecorder rec;
     REQUIRE_FALSE(rec.active());
 
     const uint64_t g1 = rec.begin(false);
@@ -119,24 +119,24 @@ TEST_CASE("CaptureRecorder handles mouse buttons, chords, stray releases, and ca
 
     // Stray release from clicking the "Record From" button before pressing any new button.
     auto s0 = rec.on_event(g1, {"Mouse", "BTN_LEFT", 0});
-    REQUIRE(s0.kind == umr::CaptureStepKind::Ignored);
+    REQUIRE(s0.kind == input_remapper::CaptureStepKind::Ignored);
     REQUIRE(rec.active());
 
     // Empty key names and key repeats are ignored.
-    REQUIRE(rec.on_event(g1, {"Mouse", "", 1}).kind == umr::CaptureStepKind::Ignored);
-    REQUIRE(rec.on_event(g1, {"Mouse", "BTN_SIDE", 2}).kind == umr::CaptureStepKind::Ignored);
+    REQUIRE(rec.on_event(g1, {"Mouse", "", 1}).kind == input_remapper::CaptureStepKind::Ignored);
+    REQUIRE(rec.on_event(g1, {"Mouse", "BTN_SIDE", 2}).kind == input_remapper::CaptureStepKind::Ignored);
 
     // Stale generation is ignored.
-    REQUIRE(rec.on_event(g1 - 1, {"Mouse", "BTN_SIDE", 1}).kind == umr::CaptureStepKind::Ignored);
+    REQUIRE(rec.on_event(g1 - 1, {"Mouse", "BTN_SIDE", 1}).kind == input_remapper::CaptureStepKind::Ignored);
 
     // Single mouse button press & release.
     auto s1 = rec.on_event(g1, {"Mouse", "BTN_SIDE", 1});
-    REQUIRE(s1.kind == umr::CaptureStepKind::Updated);
+    REQUIRE(s1.kind == input_remapper::CaptureStepKind::Updated);
     REQUIRE(s1.text == "BTN_SIDE");
     REQUIRE(rec.active());
 
     auto s2 = rec.on_event(g1, {"Mouse", "BTN_SIDE", 0});
-    REQUIRE(s2.kind == umr::CaptureStepKind::Completed);
+    REQUIRE(s2.kind == input_remapper::CaptureStepKind::Completed);
     REQUIRE(s2.text == "BTN_SIDE");
     REQUIRE_FALSE(rec.active());
 
@@ -146,20 +146,20 @@ TEST_CASE("CaptureRecorder handles mouse buttons, chords, stray releases, and ca
     REQUIRE(rec.on_event(g2, {"Kbd", "KEY_LEFTCTRL", 1}).text == "KEY_LEFTCTRL");
     REQUIRE(rec.on_event(g2, {"Kbd", "BTN_EXTRA", 1}).text == "KEY_LEFTCTRL + BTN_EXTRA");
     // Releasing one key while another is still held must not complete yet.
-    REQUIRE(rec.on_event(g2, {"Kbd", "BTN_EXTRA", 0}).kind == umr::CaptureStepKind::Ignored);
+    REQUIRE(rec.on_event(g2, {"Kbd", "BTN_EXTRA", 0}).kind == input_remapper::CaptureStepKind::Ignored);
     REQUIRE(rec.active());
 
     auto done = rec.on_event(g2, {"Kbd", "KEY_LEFTCTRL", 0});
-    REQUIRE(done.kind == umr::CaptureStepKind::Completed);
+    REQUIRE(done.kind == input_remapper::CaptureStepKind::Completed);
     REQUIRE(done.text == "KEY_LEFTCTRL + BTN_EXTRA");
     REQUIRE_FALSE(rec.active());
 
     // Cancel invalidates active capture and old generation.
     const uint64_t g3 = rec.begin(false);
-    REQUIRE(rec.on_event(g3, {"Mouse", "BTN_MIDDLE", 1}).kind == umr::CaptureStepKind::Updated);
+    REQUIRE(rec.on_event(g3, {"Mouse", "BTN_MIDDLE", 1}).kind == input_remapper::CaptureStepKind::Updated);
     rec.cancel();
     REQUIRE_FALSE(rec.active());
-    REQUIRE(rec.on_event(g3, {"Mouse", "BTN_MIDDLE", 0}).kind == umr::CaptureStepKind::Ignored);
+    REQUIRE(rec.on_event(g3, {"Mouse", "BTN_MIDDLE", 0}).kind == input_remapper::CaptureStepKind::Ignored);
 }
 
 TEST_CASE("StreamSession::stop inside on_event callback does not deadlock", "[ipc][stream]") {
@@ -180,7 +180,7 @@ TEST_CASE("StreamSession::stop inside on_event callback does not deadlock", "[ip
         ::close(cfd);
     });
 
-    umr::IpcClient::StreamSession session;
+    input_remapper::IpcClient::StreamSession session;
     std::mutex mu;
     std::condition_variable cv;
     std::vector<std::string> seen_events;
@@ -189,7 +189,7 @@ TEST_CASE("StreamSession::stop inside on_event callback does not deadlock", "[ip
 
     auto res = session.start_capture(
         sock.path(),
-        [&](const umr::ipc::CaptureEvent& ev) {
+        [&](const input_remapper::ipc::CaptureEvent& ev) {
             {
                 std::scoped_lock lk(mu);
                 seen_events.push_back(std::format("{}:{}", ev.key_name, ev.value));
@@ -237,14 +237,14 @@ TEST_CASE("StreamSession::stop inside on_error callback does not deadlock", "[ip
         ::close(cfd);
     });
 
-    umr::IpcClient::StreamSession session;
+    input_remapper::IpcClient::StreamSession session;
     std::mutex mu;
     std::condition_variable cv;
     std::string error_msg;
 
     auto res = session.start_capture(
         sock.path(),
-        [](const umr::ipc::CaptureEvent&) {},
+        [](const input_remapper::ipc::CaptureEvent&) {},
         [&](const std::string& err) {
             session.stop();
             {
@@ -291,11 +291,11 @@ TEST_CASE("StreamSession concurrent stop() stress test has no ABBA deadlock or r
             ::close(cfd);
         });
 
-        umr::IpcClient::StreamSession session;
+        input_remapper::IpcClient::StreamSession session;
         std::atomic<bool> saw_event{false};
         auto res = session.start_capture(
             sock.path(),
-            [&](const umr::ipc::CaptureEvent&) {
+            [&](const input_remapper::ipc::CaptureEvent&) {
                 saw_event.store(true, std::memory_order_release);
                 session.stop();
             },
@@ -335,17 +335,17 @@ TEST_CASE("StreamSession rapid start/stop/restart wakes immediately via eventfd"
     const auto t0 = std::chrono::steady_clock::now();
     std::atomic<int> unexpected_errors{0};
     {
-        umr::IpcClient::StreamSession session;
+        input_remapper::IpcClient::StreamSession session;
         for (int i = 0; i < 25; ++i) {
             auto r1 = session.start_capture(
                 sock.path(),
-                [](const umr::ipc::CaptureEvent&) {},
+                [](const input_remapper::ipc::CaptureEvent&) {},
                 [&](const std::string&) { ++unexpected_errors; });
             REQUIRE(r1.has_value());
 
             auto r2 = session.start_monitor(
                 sock.path(),
-                [](const umr::ipc::MonitorEvent&) {},
+                [](const input_remapper::ipc::MonitorEvent&) {},
                 [&](const std::string&) { ++unexpected_errors; });
             REQUIRE(r2.has_value());
 
@@ -364,7 +364,7 @@ TEST_CASE("StreamSession rapid start/stop/restart wakes immediately via eventfd"
 
 TEST_CASE("IpcServer and IpcClient end-to-end streaming and dead-client cleanup", "[ipc][stream]") {
     TempSocketPath sock;
-    umr::IpcServer server;
+    input_remapper::IpcServer server;
     REQUIRE(server.start(sock.path()).has_value());
 
     std::atomic<bool> run_loop{true};
@@ -379,12 +379,12 @@ TEST_CASE("IpcServer and IpcClient end-to-end streaming and dead-client cleanup"
         }
         return true;
     };
-    auto cmd_cb = [&](const umr::ipc::Command& cmd, int cfd) -> std::string {
-        if (cmd.kind == umr::ipc::CommandKind::CaptureStart) {
+    auto cmd_cb = [&](const input_remapper::ipc::Command& cmd, int cfd) -> std::string {
+        if (cmd.kind == input_remapper::ipc::CommandKind::CaptureStart) {
             server.set_capturing(cfd, true);
             return "OK capturing\n";
         }
-        if (cmd.kind == umr::ipc::CommandKind::MonitorStart) {
+        if (cmd.kind == input_remapper::ipc::CommandKind::MonitorStart) {
             server.set_monitoring(cfd, true);
             return "OK monitoring\n";
         }
@@ -405,7 +405,7 @@ TEST_CASE("IpcServer and IpcClient end-to-end streaming and dead-client cleanup"
         }
     });
 
-    umr::IpcClient::StreamSession session;
+    input_remapper::IpcClient::StreamSession session;
     std::mutex ev_mu;
     std::condition_variable ev_cv;
     std::vector<std::string> captured;
@@ -413,7 +413,7 @@ TEST_CASE("IpcServer and IpcClient end-to-end streaming and dead-client cleanup"
     REQUIRE(session
                 .start_capture(
                     sock.path(),
-                    [&](const umr::ipc::CaptureEvent& ev) {
+                    [&](const input_remapper::ipc::CaptureEvent& ev) {
                         {
                             std::scoped_lock lk(ev_mu);
                             captured.push_back(std::format("{}:{}", ev.key_name, ev.value));
@@ -461,16 +461,16 @@ TEST_CASE("IpcServer and IpcClient end-to-end streaming and dead-client cleanup"
 }
 
 TEST_CASE("CaptureRecorder pins to first device; other devices ignored (M29)", "[capture]") {
-    umr::CaptureRecorder rec;
+    input_remapper::CaptureRecorder rec;
     const uint64_t g = rec.begin(false);
-    REQUIRE(rec.on_event(g, {"MouseA", "KEY_A", 1}).kind == umr::CaptureStepKind::Updated);
+    REQUIRE(rec.on_event(g, {"MouseA", "KEY_A", 1}).kind == input_remapper::CaptureStepKind::Updated);
     REQUIRE(rec.pinned_device() == "MouseA");
     // Same-named key on a second device neither extends nor releases.
-    REQUIRE(rec.on_event(g, {"MouseB", "KEY_A", 1}).kind == umr::CaptureStepKind::Ignored);
-    REQUIRE(rec.on_event(g, {"MouseB", "KEY_A", 0}).kind == umr::CaptureStepKind::Ignored);
+    REQUIRE(rec.on_event(g, {"MouseB", "KEY_A", 1}).kind == input_remapper::CaptureStepKind::Ignored);
+    REQUIRE(rec.on_event(g, {"MouseB", "KEY_A", 0}).kind == input_remapper::CaptureStepKind::Ignored);
     REQUIRE(rec.active());
     auto done = rec.on_event(g, {"MouseA", "KEY_A", 0});
-    REQUIRE(done.kind == umr::CaptureStepKind::Completed);
+    REQUIRE(done.kind == input_remapper::CaptureStepKind::Completed);
     REQUIRE(done.text == "KEY_A");
 
     // Chord length is capped at the trigger limit.
@@ -497,7 +497,7 @@ TEST_CASE("IpcClient rejects truncated LIST_DEVICES (EOF before END) (M11)", "[i
             cfd, "BEGIN DEVICES\n/dev/input/event0\tMouse\t046d\t1234\t0\t1\t1\tProf\n");
         ::close(cfd);  // no END terminator
     });
-    umr::IpcClient client(sock.path());
+    input_remapper::IpcClient client(sock.path());
     auto devs = client.list_devices();
     server_thread.join();
     REQUIRE_FALSE(devs.has_value());
@@ -505,15 +505,15 @@ TEST_CASE("IpcClient rejects truncated LIST_DEVICES (EOF before END) (M11)", "[i
 
 TEST_CASE("DeviceManager timed retry backoff and due scheduling (M22)", "[devices][retry]") {
     // Exponential backoff, capped.
-    REQUIRE(umr::DeviceManager::retry_delay_ms(0) == 1000);
-    REQUIRE(umr::DeviceManager::retry_delay_ms(1) == 2000);
-    REQUIRE(umr::DeviceManager::retry_delay_ms(2) == 4000);
-    REQUIRE(umr::DeviceManager::retry_delay_ms(3) == 8000);
-    REQUIRE(umr::DeviceManager::retry_delay_ms(4) == 16000);
-    REQUIRE(umr::DeviceManager::retry_delay_ms(5) == 30000);
-    REQUIRE(umr::DeviceManager::retry_delay_ms(99) == 30000);
+    REQUIRE(input_remapper::DeviceManager::retry_delay_ms(0) == 1000);
+    REQUIRE(input_remapper::DeviceManager::retry_delay_ms(1) == 2000);
+    REQUIRE(input_remapper::DeviceManager::retry_delay_ms(2) == 4000);
+    REQUIRE(input_remapper::DeviceManager::retry_delay_ms(3) == 8000);
+    REQUIRE(input_remapper::DeviceManager::retry_delay_ms(4) == 16000);
+    REQUIRE(input_remapper::DeviceManager::retry_delay_ms(5) == 30000);
+    REQUIRE(input_remapper::DeviceManager::retry_delay_ms(99) == 30000);
 
-    umr::DeviceManager mgr;
+    input_remapper::DeviceManager mgr;
     auto fd_cb = [](int, bool) { return true; };
 
     // Not due yet: nothing attempted, entry retained.
@@ -530,24 +530,24 @@ TEST_CASE("DeviceManager timed retry backoff and due scheduling (M22)", "[device
 }
 
 TEST_CASE("default EvdevDevice/UinputDevice are safe no-ops; bad paths fail (M21/L12)", "[devices]") {
-    umr::EvdevDevice evdev;
+    input_remapper::EvdevDevice evdev;
     REQUIRE(evdev.pressed_key_codes().empty());
     REQUIRE_FALSE(evdev.any_key_pressed());
     REQUIRE_FALSE(evdev.writable());
     REQUIRE_FALSE(evdev.has_event_code(EV_LED, LED_CAPSL));
     REQUIRE_FALSE(evdev.write_event(EV_LED, LED_CAPSL, 1));
 
-    umr::UinputDevice uinput;
+    input_remapper::UinputDevice uinput;
     REQUIRE(uinput.event_fd() < 0);
     REQUIRE_FALSE(uinput.valid());
-    umr::InputEvent out{};
+    input_remapper::InputEvent out{};
     REQUIRE_FALSE(uinput.read_kernel_event(out));
     REQUIRE_FALSE(uinput.emit(EV_KEY, KEY_A, 1));
 
     // /dev/null is not an evdev device: open must fail cleanly, at either
     // the O_RDWR or the read-only fallback step.
-    REQUIRE_FALSE(umr::EvdevDevice::open("/dev/null").has_value());
-    REQUIRE_FALSE(umr::EvdevDevice::open("/nonexistent/event0").has_value());
+    REQUIRE_FALSE(input_remapper::EvdevDevice::open("/dev/null").has_value());
+    REQUIRE_FALSE(input_remapper::EvdevDevice::open("/nonexistent/event0").has_value());
 }
 
 TEST_CASE("IpcServer refuses non-socket paths and live-instance hijack (H8)", "[ipc][server]") {
@@ -559,16 +559,16 @@ TEST_CASE("IpcServer refuses non-socket paths and live-instance hijack (H8)", "[
         std::fputs("important", f);
         std::fclose(f);
     }
-    umr::IpcServer server;
+    input_remapper::IpcServer server;
     REQUIRE_FALSE(server.start(sock.path()).has_value());
     REQUIRE(std::filesystem::exists(sock.path()));
     REQUIRE_FALSE(std::filesystem::is_socket(sock.path()));
 
     // Live instance: a second server must not hijack the path.
     std::filesystem::remove(sock.path());
-    umr::IpcServer first;
+    input_remapper::IpcServer first;
     REQUIRE(first.start(sock.path()).has_value());
-    umr::IpcServer second;
+    input_remapper::IpcServer second;
     REQUIRE_FALSE(second.start(sock.path()).has_value());
     REQUIRE(std::filesystem::is_socket(sock.path()));
 
@@ -593,7 +593,7 @@ TEST_CASE("IpcServer::user_in_group accepts a real supplementary-group member (r
     // group path). In-container tests run as one uid and never hit it.
     const uid_t uid = ::getuid();
     const gid_t primary = ::getgid();
-    REQUIRE(umr::IpcServer::user_in_group(uid, primary, primary));
+    REQUIRE(input_remapper::IpcServer::user_in_group(uid, primary, primary));
 
     // Negative: a gid outside the user's group list must be rejected.
     // Pick by scanning upward from 60000 using the same libc call.
@@ -613,7 +613,7 @@ TEST_CASE("IpcServer::user_in_group accepts a real supplementary-group member (r
         }
         if (!member) break;
     }
-    REQUIRE_FALSE(umr::IpcServer::user_in_group(uid, primary, nonmember));
+    REQUIRE_FALSE(input_remapper::IpcServer::user_in_group(uid, primary, nonmember));
     // Unknown uid must fail closed.
-    REQUIRE_FALSE(umr::IpcServer::user_in_group(static_cast<uid_t>(-1), primary, primary));
+    REQUIRE_FALSE(input_remapper::IpcServer::user_in_group(static_cast<uid_t>(-1), primary, primary));
 }

@@ -5,7 +5,7 @@
 #include <mutex>
 #include <print>
 
-namespace umr {
+namespace input_remapper {
 namespace {
 
 std::atomic<LogLevel> g_log_level{LogLevel::Info};
@@ -66,4 +66,4 @@ void log_message(LogLevel level, std::string_view message) {
     }
 }
 
-}  // namespace umr
+}  // namespace input_remapper

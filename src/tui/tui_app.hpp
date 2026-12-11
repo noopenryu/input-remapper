@@ -4,7 +4,7 @@
 
 #include <string>
 
-namespace umr {
+namespace input_remapper {
 
 struct TuiOptions {
     std::string config_path{kDefaultConfigPath};
@@ -18,4 +18,4 @@ int run_tui(const TuiOptions& opts);
 /// Returns true if the current environment appears to be a Wayland session.
 bool is_wayland_session();
 
-}  // namespace umr
+}  // namespace input_remapper

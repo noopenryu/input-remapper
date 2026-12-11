@@ -9,7 +9,7 @@
 #include <sys/types.h>
 #include <unordered_map>
 
-namespace umr {
+namespace input_remapper {
 
 /// Non-blocking AF_UNIX SOCK_STREAM server integrated into the daemon epoll loop.
 ///
@@ -96,4 +96,4 @@ private:
     void unlink_own_socket();
 };
 
-}  // namespace umr
+}  // namespace input_remapper

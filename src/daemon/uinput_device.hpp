@@ -8,7 +8,7 @@
 #include <libevdev/libevdev.h>
 #include <string>
 
-namespace umr {
+namespace input_remapper {
 
 /// RAII wrapper around a virtual /dev/uinput device managed via libevdev_uinput.
 class UinputDevice {
@@ -57,4 +57,4 @@ private:
     void close_resources() noexcept;
 };
 
-}  // namespace umr
+}  // namespace input_remapper

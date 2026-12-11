@@ -1,11 +1,11 @@
 # syntax=docker/dockerfile:1
-# Test/build image for ubuntu-mouse-remap.
+# Test/build image for input-remapper.
 #
 # Isolation contract (see docs/development.md):
 #   * Dependencies are baked into the image at build time (apt layer).
 #     Running the tests needs no network: compose uses `network_mode: none`.
-#   * Nothing in this image talks to the host's mouse-remapd, systemd,
-#     /dev/input, /dev/uinput, or /run/ubuntu-mouse-remap/*.sock.
+#   * Nothing in this image talks to the host's input-remapperd, systemd,
+#     /dev/input, /dev/uinput, or /run/input-remapper/*.sock.
 #     Those are simply not mounted (see compose.yaml) and no device or
 #     privileged mode is requested anywhere.
 #   * The image runs as an unprivileged builder user, never as root at

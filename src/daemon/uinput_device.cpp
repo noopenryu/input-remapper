@@ -10,7 +10,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace umr {
+namespace input_remapper {
 namespace {
 
 constexpr uint16_t kVirtualVendor = 0x1209;
@@ -83,7 +83,7 @@ std::expected<UinputDevice, std::string> UinputDevice::create_passthrough(const 
         return std::unexpected("Failed to allocate libevdev template");
     }
 
-    std::string virt_name = std::format("ubuntu-mouse-remap: {}", src.name());
+    std::string virt_name = std::format("input-remapper: {}", src.name());
     if (virt_name.size() >= 80) {
         virt_name.resize(79);
     }
@@ -128,7 +128,7 @@ std::expected<UinputDevice, std::string> UinputDevice::create_virtual_keyboard()
         return std::unexpected("Failed to allocate libevdev template for virtual keyboard");
     }
 
-    libevdev_set_name(tmpl, "ubuntu-mouse-remap: virtual keyboard");
+    libevdev_set_name(tmpl, "input-remapper: virtual keyboard");
     libevdev_set_id_bustype(tmpl, BUS_VIRTUAL);
     libevdev_set_id_vendor(tmpl, kVirtualVendor);
     libevdev_set_id_product(tmpl, kVirtualKbdProduct);
@@ -168,7 +168,7 @@ std::expected<UinputDevice, std::string> UinputDevice::create_virtual_mouse() {
         return std::unexpected("Failed to allocate libevdev template for virtual mouse");
     }
 
-    libevdev_set_name(tmpl, "ubuntu-mouse-remap: virtual mouse");
+    libevdev_set_name(tmpl, "input-remapper: virtual mouse");
     libevdev_set_id_bustype(tmpl, BUS_VIRTUAL);
     libevdev_set_id_vendor(tmpl, kVirtualVendor);
     libevdev_set_id_product(tmpl, kVirtualMouseProduct);
@@ -251,4 +251,4 @@ std::string UinputDevice::devnode() const {
     return node != nullptr ? std::string(node) : std::string{};
 }
 
-}  // namespace umr
+}  // namespace input_remapper

@@ -16,7 +16,7 @@
 #include <unistd.h>
 #include <vector>
 
-namespace umr {
+namespace input_remapper {
 namespace {
 
 constexpr size_t kMaxRxBufferBytes = 64 * 1024;
@@ -421,4 +421,4 @@ void IpcServer::broadcast_monitor(const ipc::MonitorEvent& ev,
     }
 }
 
-}  // namespace umr
+}  // namespace input_remapper

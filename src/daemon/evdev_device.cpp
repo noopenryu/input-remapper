@@ -12,7 +12,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace umr {
+namespace input_remapper {
 
 EvdevDevice::~EvdevDevice() {
     close_resources();
@@ -145,7 +145,9 @@ uint16_t EvdevDevice::bus_type() const noexcept {
 bool EvdevDevice::is_virtual_self() const {
     // Only *our* uinput devices are rejected. Other tools' virtual devices
     // (BUS_VIRTUAL) are legitimate remap sources for users who chain them (M23).
-    if (name().starts_with("ubuntu-mouse-remap:")) {
+    // "ubuntu-mouse-remap:" is the pre-rename name; still reject its devices
+    // so a not-yet-migrated old daemon's virtual devices are not grabbed.
+    if (name().starts_with("input-remapper:") || name().starts_with("ubuntu-mouse-remap:")) {
         return true;
     }
     constexpr uint16_t kVirtualVendor = 0x1209;
@@ -249,4 +251,4 @@ void EvdevDevice::ungrab() {
     }
 }
 
-}  // namespace umr
+}  // namespace input_remapper

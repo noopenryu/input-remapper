@@ -6,36 +6,36 @@
 
 namespace {
 
-umr::AppConfig make_sample_config() {
-    umr::AppConfig cfg;
+input_remapper::AppConfig make_sample_config() {
+    input_remapper::AppConfig cfg;
     cfg.grab_timeout_ms = 500;
     cfg.wayland_only = true;
 
-    umr::DeviceProfile mouse;
+    input_remapper::DeviceProfile mouse;
     mouse.name = "Logitech MX Master";
     mouse.vendor_id = 0x046d;
     mouse.product_id = 0xb034;
     mouse.enabled = true;
-    mouse.mappings.push_back(umr::MappingRule{
+    mouse.mappings.push_back(input_remapper::MappingRule{
         .from = {BTN_SIDE},
         .to = {KEY_LEFTALT, KEY_LEFT},
-        .mode = umr::TriggerMode::Tap,
+        .mode = input_remapper::TriggerMode::Tap,
         .description = "Browser Back",
     });
-    mouse.mappings.push_back(umr::MappingRule{
+    mouse.mappings.push_back(input_remapper::MappingRule{
         .from = {BTN_MIDDLE},
         .to = {KEY_LEFTMETA},
-        .mode = umr::TriggerMode::Hold,
+        .mode = input_remapper::TriggerMode::Hold,
         .description = "GNOME Overview",
     });
 
-    umr::DeviceProfile kbd;
+    input_remapper::DeviceProfile kbd;
     kbd.name = "Keychron";
     kbd.enabled = false;
-    kbd.mappings.push_back(umr::MappingRule{
+    kbd.mappings.push_back(input_remapper::MappingRule{
         .from = {KEY_CAPSLOCK},
         .to = {KEY_ESC},
-        .mode = umr::TriggerMode::Hold,
+        .mode = input_remapper::TriggerMode::Hold,
         .description = "Caps to Esc",
     });
 
@@ -47,16 +47,16 @@ umr::AppConfig make_sample_config() {
 }  // namespace
 
 TEST_CASE("TuiModel dirty detection, multi-step undo/redo, and selection clamping", "[tui][model]") {
-    umr::TuiModel model(make_sample_config());
+    input_remapper::TuiModel model(make_sample_config());
     REQUIRE_FALSE(model.is_dirty());
     REQUIRE_FALSE(model.can_undo());
     REQUIRE_FALSE(model.can_redo());
 
     // Add a mapping on device 0
-    auto add_res = model.add_mapping(0, umr::MappingRule{
+    auto add_res = model.add_mapping(0, input_remapper::MappingRule{
                                             .from = {BTN_EXTRA},
                                             .to = {KEY_LEFTALT, KEY_RIGHT},
-                                            .mode = umr::TriggerMode::Tap,
+                                            .mode = input_remapper::TriggerMode::Tap,
                                             .description = "Browser Forward",
                                         });
     REQUIRE(add_res.has_value());
@@ -111,13 +111,13 @@ TEST_CASE("TuiModel dirty detection, multi-step undo/redo, and selection clampin
 }
 
 TEST_CASE("TuiModel history cap and device deletion clamping", "[tui][model]") {
-    umr::TuiModel model(make_sample_config());
+    input_remapper::TuiModel model(make_sample_config());
 
     for (uint32_t i = 1; i <= 60; ++i) {
         auto res = model.update_settings(i * 10, true);
         REQUIRE(res.has_value());
     }
-    REQUIRE(model.undo_depth() == umr::TuiModel::kMaxHistory);
+    REQUIRE(model.undo_depth() == input_remapper::TuiModel::kMaxHistory);
 
     model.set_selected_device(1);
     REQUIRE(model.selected_device() == 1);
@@ -131,7 +131,7 @@ TEST_CASE("TuiModel history cap and device deletion clamping", "[tui][model]") {
 
 TEST_CASE("TuiModel compute_diff accurately classifies added, modified, and removed items",
           "[tui][diff]") {
-    umr::TuiModel model(make_sample_config());
+    input_remapper::TuiModel model(make_sample_config());
     REQUIRE(model.compute_diff().empty());
 
     // Modify settings
@@ -144,19 +144,19 @@ TEST_CASE("TuiModel compute_diff accurately classifies added, modified, and remo
 
     // Modify mapping 0 on device 0, remove mapping 1, add a new mapping
     auto rule0 = model.config().devices[0].mappings[0];
-    rule0.mode = umr::TriggerMode::Hold;
+    rule0.mode = input_remapper::TriggerMode::Hold;
     REQUIRE(model.update_mapping(0, 0, rule0).has_value());
     REQUIRE(model.delete_mapping(0, 1).has_value());
-    REQUIRE(model.add_mapping(0, umr::MappingRule{
+    REQUIRE(model.add_mapping(0, input_remapper::MappingRule{
                                      .from = {BTN_EXTRA},
                                      .to = {KEY_LEFTCTRL, KEY_V},
-                                     .mode = umr::TriggerMode::Tap,
+                                     .mode = input_remapper::TriggerMode::Tap,
                                      .description = "Paste",
                                  })
                 .has_value());
 
     // Add a new device
-    umr::DeviceProfile trackball;
+    input_remapper::DeviceProfile trackball;
     trackball.name = "Trackball";
     trackball.enabled = true;
     REQUIRE(model.add_device(std::move(trackball)).has_value());
@@ -174,67 +174,67 @@ TEST_CASE("Live mapping draft validator checks keys, limits, and duplicate trigg
     const auto* mouse = &cfg.devices[0];
 
     // Empty fields
-    auto empty_val = umr::validate_mapping_draft("", "", mouse, std::nullopt);
+    auto empty_val = input_remapper::validate_mapping_draft("", "", mouse, std::nullopt);
     REQUIRE_FALSE(empty_val.can_save());
     REQUIRE(empty_val.from.empty);
     REQUIRE(empty_val.to.empty);
 
     // Unknown key name
-    auto bad_key = umr::validate_mapping_draft("NOT_A_KEY", "CTRL + C", mouse, std::nullopt);
+    auto bad_key = input_remapper::validate_mapping_draft("NOT_A_KEY", "CTRL + C", mouse, std::nullopt);
     REQUIRE_FALSE(bad_key.from.valid);
     REQUIRE(bad_key.to.valid);
     REQUIRE_FALSE(bad_key.can_save());
 
     // Duplicate trigger when adding a new rule
-    auto dup_add = umr::validate_mapping_draft("MOUSE_SIDE", "CTRL + C", mouse, std::nullopt);
+    auto dup_add = input_remapper::validate_mapping_draft("MOUSE_SIDE", "CTRL + C", mouse, std::nullopt);
     REQUIRE(dup_add.from.valid);
     REQUIRE(dup_add.to.valid);
     REQUIRE(dup_add.duplicate_trigger);
     REQUIRE_FALSE(dup_add.can_save());
 
     // Same trigger IS allowed when editing that exact rule index (0)
-    auto self_edit = umr::validate_mapping_draft("BTN_SIDE", "CTRL + C", mouse, size_t{0});
+    auto self_edit = input_remapper::validate_mapping_draft("BTN_SIDE", "CTRL + C", mouse, size_t{0});
     REQUIRE(self_edit.from.valid);
     REQUIRE(self_edit.to.valid);
     REQUIRE_FALSE(self_edit.duplicate_trigger);
     REQUIRE(self_edit.can_save());
 
     // Trigger colliding with OTHER rule (1) while editing index 0 is rejected
-    auto other_dup = umr::validate_mapping_draft("BTN_MIDDLE", "KEY_ESC", mouse, size_t{0});
+    auto other_dup = input_remapper::validate_mapping_draft("BTN_MIDDLE", "KEY_ESC", mouse, size_t{0});
     REQUIRE(other_dup.duplicate_trigger);
     REQUIRE_FALSE(other_dup.can_save());
 
     // Too many keys in 'from' (> 6)
-    auto too_many = umr::validate_mapping_draft(
+    auto too_many = input_remapper::validate_mapping_draft(
         "KEY_A + KEY_B + KEY_C + KEY_D + KEY_E + KEY_F + KEY_G", "KEY_ESC", mouse, std::nullopt);
     REQUIRE_FALSE(too_many.from.valid);
 }
 
 TEST_CASE("Live device and settings draft validators", "[tui][val]") {
-    REQUIRE_FALSE(umr::validate_device_draft("   ", "", "").valid);
-    REQUIRE_FALSE(umr::validate_device_draft("Mouse", "0xZZZZ", "").valid);
-    REQUIRE_FALSE(umr::validate_device_draft("Mouse", "-1", "").valid);
-    REQUIRE_FALSE(umr::validate_device_draft("Mouse", "70000", "").valid);
+    REQUIRE_FALSE(input_remapper::validate_device_draft("   ", "", "").valid);
+    REQUIRE_FALSE(input_remapper::validate_device_draft("Mouse", "0xZZZZ", "").valid);
+    REQUIRE_FALSE(input_remapper::validate_device_draft("Mouse", "-1", "").valid);
+    REQUIRE_FALSE(input_remapper::validate_device_draft("Mouse", "70000", "").valid);
 
-    auto hex_ok = umr::validate_device_draft("", "0x046d", "45108");
+    auto hex_ok = input_remapper::validate_device_draft("", "0x046d", "45108");
     REQUIRE(hex_ok.valid);
     REQUIRE(hex_ok.vendor_id == 0x046d);
     REQUIRE(hex_ok.product_id == 45108);
     REQUIRE(hex_ok.name.empty());
 
     // Trimmed name is returned for storage (raw form text must not be persisted).
-    auto padded = umr::validate_device_draft("  Mouse  ", "0x046d", "");
+    auto padded = input_remapper::validate_device_draft("  Mouse  ", "0x046d", "");
     REQUIRE(padded.valid);
     REQUIRE(padded.name == "Mouse");
-    auto spaces_only = umr::validate_device_draft("   ", "0x046d", "");
+    auto spaces_only = input_remapper::validate_device_draft("   ", "0x046d", "");
     REQUIRE(spaces_only.valid);
     REQUIRE(spaces_only.name.empty());
 
-    REQUIRE_FALSE(umr::validate_settings_draft("").has_value());
-    REQUIRE_FALSE(umr::validate_settings_draft("-5").has_value());
-    REQUIRE_FALSE(umr::validate_settings_draft("10001").has_value());
-    REQUIRE_FALSE(umr::validate_settings_draft("500ms").has_value());
-    REQUIRE(umr::validate_settings_draft(" 500 ").value() == 500);
+    REQUIRE_FALSE(input_remapper::validate_settings_draft("").has_value());
+    REQUIRE_FALSE(input_remapper::validate_settings_draft("-5").has_value());
+    REQUIRE_FALSE(input_remapper::validate_settings_draft("10001").has_value());
+    REQUIRE_FALSE(input_remapper::validate_settings_draft("500ms").has_value());
+    REQUIRE(input_remapper::validate_settings_draft(" 500 ").value() == 500);
 }
 
 TEST_CASE("Hardware status and profile matching mirror daemon match_profile semantics",
@@ -243,7 +243,7 @@ TEST_CASE("Hardware status and profile matching mirror daemon match_profile sema
     const auto& mouse_prof = cfg.devices[0];
     const auto& kbd_prof = cfg.devices[1];
 
-    umr::ipc::DeviceInfo hw_mouse{
+    input_remapper::ipc::DeviceInfo hw_mouse{
         .path = "/dev/input/event5",
         .name = "Logitech MX Master 3S",
         .vendor_id = 0x046d,
@@ -253,7 +253,7 @@ TEST_CASE("Hardware status and profile matching mirror daemon match_profile sema
         .grabbed = true,
         .matched_profile = "Logitech MX Master",
     };
-    umr::ipc::DeviceInfo hw_kbd{
+    input_remapper::ipc::DeviceInfo hw_kbd{
         .path = "/dev/input/event3",
         .name = "keychron k2 pro",
         .vendor_id = 0x3434,
@@ -263,28 +263,28 @@ TEST_CASE("Hardware status and profile matching mirror daemon match_profile sema
         .grabbed = false,
         .matched_profile = "Keychron",
     };
-    std::vector<umr::ipc::DeviceInfo> detected{hw_mouse, hw_kbd};
+    std::vector<input_remapper::ipc::DeviceInfo> detected{hw_mouse, hw_kbd};
 
-    REQUIRE(umr::device_hardware_status(mouse_prof, false, detected) ==
-            umr::DeviceHardwareStatus::Offline);
-    REQUIRE(umr::device_hardware_status(mouse_prof, true, detected) ==
-            umr::DeviceHardwareStatus::Grabbed);
-    REQUIRE(umr::device_hardware_status(kbd_prof, true, detected) ==
-            umr::DeviceHardwareStatus::Connected);
+    REQUIRE(input_remapper::device_hardware_status(mouse_prof, false, detected) ==
+            input_remapper::DeviceHardwareStatus::Offline);
+    REQUIRE(input_remapper::device_hardware_status(mouse_prof, true, detected) ==
+            input_remapper::DeviceHardwareStatus::Grabbed);
+    REQUIRE(input_remapper::device_hardware_status(kbd_prof, true, detected) ==
+            input_remapper::DeviceHardwareStatus::Connected);
 
-    umr::DeviceProfile missing;
+    input_remapper::DeviceProfile missing;
     missing.name = "Nonexistent Mouse";
-    REQUIRE(umr::device_hardware_status(missing, true, detected) ==
-            umr::DeviceHardwareStatus::Unplugged);
+    REQUIRE(input_remapper::device_hardware_status(missing, true, detected) ==
+            input_remapper::DeviceHardwareStatus::Unplugged);
 
-    REQUIRE(umr::profile_covers_device(cfg, hw_mouse) == "Logitech MX Master");
-    REQUIRE(umr::profile_covers_device(cfg, hw_kbd) == "Keychron");
+    REQUIRE(input_remapper::profile_covers_device(cfg, hw_mouse) == "Logitech MX Master");
+    REQUIRE(input_remapper::profile_covers_device(cfg, hw_kbd) == "Keychron");
 }
 
 TEST_CASE("TuiModel trims device names and rejects duplicate profiles", "[tui][model]") {
-    umr::TuiModel model(make_sample_config());
+    input_remapper::TuiModel model(make_sample_config());
 
-    umr::DeviceProfile pad;
+    input_remapper::DeviceProfile pad;
     pad.name = "  Trackball  ";
     pad.vendor_id = 0x1234;
     REQUIRE(model.add_device(pad).has_value());
@@ -293,7 +293,7 @@ TEST_CASE("TuiModel trims device names and rejects duplicate profiles", "[tui][m
     // Exact duplicate (name compared case-insensitively) is rejected without
     // touching undo history.
     const size_t depth_before = model.undo_depth();
-    umr::DeviceProfile dup;
+    input_remapper::DeviceProfile dup;
     dup.name = "logitech mx master";
     dup.vendor_id = 0x046d;
     dup.product_id = 0xb034;
@@ -328,12 +328,12 @@ TEST_CASE("TuiModel trims device names and rejects duplicate profiles", "[tui][m
 
 TEST_CASE("TuiModel compute_diff only pairs by name when it is unique", "[tui][diff]") {
     {
-        umr::AppConfig cfg;
-        umr::DeviceProfile dev;
+        input_remapper::AppConfig cfg;
+        input_remapper::DeviceProfile dev;
         dev.name = "Mouse";
         dev.vendor_id = 1;
         cfg.devices.push_back(dev);
-        umr::TuiModel model(cfg);
+        input_remapper::TuiModel model(cfg);
         auto upd = model.config().devices[0];
         upd.vendor_id = 2;
         REQUIRE(model.update_device(0, upd).has_value());
@@ -343,17 +343,17 @@ TEST_CASE("TuiModel compute_diff only pairs by name when it is unique", "[tui][d
         REQUIRE(diff.removed == 0);
     }
     {
-        umr::AppConfig cfg;
+        input_remapper::AppConfig cfg;
         for (uint16_t vid : {uint16_t{1}, uint16_t{2}}) {
-            umr::DeviceProfile dev;
+            input_remapper::DeviceProfile dev;
             dev.name = "Mouse";
             dev.vendor_id = vid;
             cfg.devices.push_back(dev);
         }
-        umr::TuiModel model(cfg);
+        input_remapper::TuiModel model(cfg);
         REQUIRE(model.delete_device(0).has_value());
         for (uint16_t vid : {uint16_t{3}, uint16_t{4}}) {
-            umr::DeviceProfile dev;
+            input_remapper::DeviceProfile dev;
             dev.name = "Mouse";
             dev.vendor_id = vid;
             REQUIRE(model.add_device(dev).has_value());
@@ -366,11 +366,11 @@ TEST_CASE("TuiModel compute_diff only pairs by name when it is unique", "[tui][d
 }
 
 TEST_CASE("device draft VID/PID parsing is decimal unless 0x-prefixed (M6)", "[tui][val]") {
-    auto v = umr::validate_device_draft("Mouse", "010", "0x10");
+    auto v = input_remapper::validate_device_draft("Mouse", "010", "0x10");
     REQUIRE(v.valid);
     REQUIRE(v.vendor_id == 10);
     REQUIRE(v.product_id == 16);
-    auto v2 = umr::validate_device_draft("Mouse", "08", "09");
+    auto v2 = input_remapper::validate_device_draft("Mouse", "08", "09");
     REQUIRE(v2.valid);
     REQUIRE(v2.vendor_id == 8);
     REQUIRE(v2.product_id == 9);
@@ -378,17 +378,17 @@ TEST_CASE("device draft VID/PID parsing is decimal unless 0x-prefixed (M6)", "[t
 
 TEST_CASE("compute_diff ignores trigger reorder and case-only renames are modifications (L7)",
           "[tui][diff]") {
-    umr::AppConfig cfg;
-    umr::DeviceProfile dev;
+    input_remapper::AppConfig cfg;
+    input_remapper::DeviceProfile dev;
     dev.name = "Mouse";
-    dev.mappings.push_back(umr::MappingRule{
+    dev.mappings.push_back(input_remapper::MappingRule{
         .from = {KEY_LEFTALT, KEY_H},
         .to = {KEY_LEFT},
-        .mode = umr::TriggerMode::Hold,
+        .mode = input_remapper::TriggerMode::Hold,
         .description = "chord",
     });
     cfg.devices.push_back(dev);
-    umr::TuiModel model(cfg);
+    input_remapper::TuiModel model(cfg);
 
     auto reordered = model.config().devices[0].mappings[0];
     reordered.from = {KEY_H, KEY_LEFTALT};
@@ -406,25 +406,25 @@ TEST_CASE("compute_diff ignores trigger reorder and case-only renames are modifi
 }
 
 TEST_CASE("All common mapping presets parse cleanly and pass validate_config", "[tui][presets]") {
-    auto presets = umr::common_mapping_presets();
+    auto presets = input_remapper::common_mapping_presets();
     REQUIRE_FALSE(presets.empty());
 
     for (const auto& p : presets) {
-        auto from_codes = umr::parse_key_combo_string(p.from);
-        auto to_codes = umr::parse_key_combo_string(p.to);
+        auto from_codes = input_remapper::parse_key_combo_string(p.from);
+        auto to_codes = input_remapper::parse_key_combo_string(p.to);
         REQUIRE(from_codes.has_value());
         REQUIRE(to_codes.has_value());
 
-        umr::AppConfig cfg;
-        umr::DeviceProfile dev;
+        input_remapper::AppConfig cfg;
+        input_remapper::DeviceProfile dev;
         dev.name = "Test Device";
-        dev.mappings.push_back(umr::MappingRule{
+        dev.mappings.push_back(input_remapper::MappingRule{
             .from = *from_codes,
             .to = *to_codes,
             .mode = p.mode,
             .description = std::string(p.description),
         });
         cfg.devices.push_back(std::move(dev));
-        REQUIRE(umr::validate_config(cfg).has_value());
+        REQUIRE(input_remapper::validate_config(cfg).has_value());
     }
 }

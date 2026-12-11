@@ -14,7 +14,7 @@
 #include <systemd/sd-daemon.h>
 #include <unistd.h>
 
-namespace umr {
+namespace input_remapper {
 namespace {
 constexpr auto kMinReloadInterval = std::chrono::milliseconds(100);
 }
@@ -282,7 +282,7 @@ void DaemonApp::handle_udev() {
 int DaemonApp::run() {
     running_ = true;
     sd_notify(0, "READY=1");
-    log_info("mouse-remapd ready ({} active grabbed device(s))",
+    log_info("input-remapperd ready ({} active grabbed device(s))",
              device_manager_.active_grabbed_count());
 
     auto fd_cb = [this](int fd, bool add) { return epoll_update(fd, add); };
@@ -346,4 +346,4 @@ int DaemonApp::run() {
     return exit_code;
 }
 
-}  // namespace umr
+}  // namespace input_remapper

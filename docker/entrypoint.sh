@@ -4,7 +4,7 @@
 # absence first (fail closed if isolation was misconfigured).
 set -euo pipefail
 
-SRC="${UMR_SRC:-/src}"
+SRC="${INPUT_REMAPPER_SRC:-/src}"
 cd "${SRC}"
 
 usage() {
@@ -26,7 +26,8 @@ assert_isolation() {
     # host devices/sockets mounted and must not proceed.
     local fail=0
     if [[ -e /dev/uinput ]]; then echo "ISOLATION VIOLATION: /dev/uinput present" >&2; fail=1; fi
-    if [[ -S /run/ubuntu-mouse-remap/daemon.sock ]]; then echo "ISOLATION VIOLATION: host daemon socket present" >&2; fail=1; fi
+    if [[ -S /run/input-remapper/daemon.sock ]]; then echo "ISOLATION VIOLATION: host daemon socket present" >&2; fail=1; fi
+    if [[ -S /run/ubuntu-mouse-remap/daemon.sock ]]; then echo "ISOLATION VIOLATION: pre-rename host daemon socket present" >&2; fail=1; fi
     if compgen -G "/dev/input/event*" >/dev/null; then echo "ISOLATION VIOLATION: host input devices present" >&2; fail=1; fi
     if [[ "${fail}" -ne 0 ]]; then exit 3; fi
     echo "==> isolation check OK: no /dev/uinput, no /dev/input/event*, no host daemon socket"
@@ -35,7 +36,7 @@ assert_isolation() {
 if [[ ! -w /src/build ]]; then
     echo "ERROR: /src/build is not writable by uid=$(id -u)." >&2
     echo "       The build volume was likely created with wrong ownership." >&2
-    echo "       Fix: docker volume rm ubuntu-mouse-remap-build   # then re-run" >&2
+    echo "       Fix: docker compose down -v   # then re-run (recreates the build volume)" >&2
     exit 3
 fi
 
@@ -66,17 +67,17 @@ do_smoke() {
     local bin="build/${p}"
     # Always rebuild: smoke must never test stale binaries from the volume (B3).
     do_build "${p}"
-    echo "==> ${bin}/mouse-remapd --help"
-    "${bin}/mouse-remapd" --help
-    echo "==> ${bin}/mouse-remap --help / --version"
-    "${bin}/mouse-remap" --help
-    "${bin}/mouse-remap" --version
+    echo "==> ${bin}/input-remapperd --help"
+    "${bin}/input-remapperd" --help
+    echo "==> ${bin}/input-remapper --help / --version"
+    "${bin}/input-remapper" --help
+    "${bin}/input-remapper" --version
     echo "==> validate example config (pure file parse; no socket involved)"
-    "${bin}/mouse-remap" validate "${SRC}/config/example.yaml"
+    "${bin}/input-remapper" validate "${SRC}/config/example.yaml"
     echo "==> ldd: no unresolved libraries"
     # `if cmd | grep; then exit` form: `! cmd | grep` under set -e/pipefail
     # can never fail the script (B1).
-    ldd_output="$(ldd "${bin}/mouse-remapd" "${bin}/mouse-remap")"
+    ldd_output="$(ldd "${bin}/input-remapperd" "${bin}/input-remapper")"
     echo "${ldd_output}"
     if grep -q "not found" <<<"${ldd_output}"; then
         echo "SMOKE FAILURE: unresolved shared libraries" >&2
@@ -85,7 +86,7 @@ do_smoke() {
     # Negative check: there is no daemon to talk to in here. A successful
     # `status` would mean the host socket leaked into the container.
     echo "==> status must fail (no host daemon reachable from inside)"
-    if "${bin}/mouse-remap" status --socket /run/ubuntu-mouse-remap/daemon.sock; then
+    if "${bin}/input-remapper" status --socket /run/input-remapper/daemon.sock; then
         echo "ISOLATION VIOLATION: reached a daemon at the host socket path" >&2
         exit 3
     fi
@@ -95,11 +96,11 @@ do_smoke() {
     if command -v script >/dev/null 2>&1; then
         echo "==> PTY smoke: TUI under script(1) at 40x12, quit with q"
         printf 'q' | timeout 20 script -qec \
-            "stty cols 40 rows 12; exec ${bin}/mouse-remap --ignore-wayland-check --config /tmp/umr-smoke.yaml" \
-            /dev/null > /tmp/umr-pty.out 2>&1 || true
-        if ! grep -q "Devices" /tmp/umr-pty.out; then
+            "stty cols 40 rows 12; exec ${bin}/input-remapper --ignore-wayland-check --config /tmp/input-remapper-smoke.yaml" \
+            /dev/null > /tmp/input-remapper-pty.out 2>&1 || true
+        if ! grep -q "Devices" /tmp/input-remapper-pty.out; then
             echo "PTY SMOKE FAILURE: TUI did not render under pty" >&2
-            cat /tmp/umr-pty.out >&2
+            cat /tmp/input-remapper-pty.out >&2
             exit 1
         fi
         echo "==> PTY smoke OK"
@@ -120,13 +121,13 @@ do_deb() {
     if [[ -d /out && -w /out ]]; then
         echo "==> Exporting .deb to mounted /out"
         # build-deb.sh cleans the output dir, so exactly one .deb exists.
-        cp -v "${out}"/ubuntu-mouse-remap_*.deb /out/
+        cp -v "${out}"/input-remapper_*.deb /out/
     else
         echo "==> .deb kept in-container at ${out} (mount /out to export)"
     fi
     # The packaged unit must point at a binary the package ships (B6).
     local unit_file
-    unit_file="$(dpkg-deb --fsys-tarfile "${out}"/ubuntu-mouse-remap_*.deb | tar -xOf - ./usr/lib/systemd/system/mouse-remapd.service 2>/dev/null)" || true
+    unit_file="$(dpkg-deb --fsys-tarfile "${out}"/input-remapper_*.deb | tar -xOf - ./usr/lib/systemd/system/input-remapperd.service 2>/dev/null)" || true
     if [[ -n "${unit_file}" ]]; then
         echo "==> Packaged unit ExecStart: $(echo "${unit_file}" | grep '^ExecStart=')"
     fi

@@ -10,7 +10,7 @@
 #include <linux/input.h>
 #include <set>
 
-namespace umr {
+namespace input_remapper {
 namespace {
 
 std::string to_lower(std::string_view sv) {
@@ -600,4 +600,4 @@ size_t DeviceManager::active_grabbed_count() const noexcept {
     return count;
 }
 
-}  // namespace umr
+}  // namespace input_remapper

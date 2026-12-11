@@ -6,10 +6,10 @@ case "$1" in
         if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
             # Stop first, then disable; surface failures instead of leaving
             # an orphaned daemon or a dangling enable symlink behind (B7).
-            if systemctl is-active --quiet mouse-remapd.service; then
-                systemctl stop mouse-remapd.service
+            if systemctl is-active --quiet input-remapperd.service; then
+                systemctl stop input-remapperd.service
             fi
-            systemctl disable mouse-remapd.service
+            systemctl disable input-remapperd.service
         fi
         ;;
 esac

@@ -1,35 +1,35 @@
-# Docker Compose definition for *isolated* build/test of ubuntu-mouse-remap.
+# Docker Compose definition for *isolated* build/test of input-remapper.
 #
 # Every line below is part of the isolation contract (docs/development.md).
 # What is deliberately ABSENT, and must stay absent:
 #   * no `privileged: true`
 #   * no `devices:` (no /dev/input, no /dev/uinput)
 #   * no `network_mode: host` / `pid: host` / `ipc: host`
-#   * no bind mounts of /run, /etc/ubuntu-mouse-remap, /dev, docker.sock,
+#   * no bind mounts of /run, /etc/input-remapper, /dev, docker.sock,
 #     or the host systemd/run directories
 #   * no host build/ directory: the source is mounted READ-ONLY and the
 #     whole /src/build tree is shadowed by a named Docker volume, so a
 #     host CMakeCache can never be reused and the host build/ tree is
 #     never written.
 #
-# The host's running mouse-remapd (systemd service, socket
-# /run/ubuntu-mouse-remap/daemon.sock) is therefore unreachable from here:
+# The host's running input-remapperd (systemd service, socket
+# /run/input-remapper/daemon.sock) is therefore unreachable from here:
 # network_mode is `none`, and the container has its own /dev and /run.
 
 services:
-  umr:
+  input-remapper:
     build:
       context: .
       dockerfile: Dockerfile
       args:
-        BUILDER_UID: "${UMR_UID:-1000}"
-        BUILDER_GID: "${UMR_GID:-1000}"
-    image: ubuntu-mouse-remap:26.04-test
+        BUILDER_UID: "${INPUT_REMAPPER_UID:-1000}"
+        BUILDER_GID: "${INPUT_REMAPPER_GID:-1000}"
+    image: input-remapper:26.04-test
     pull_policy: build
 
     # Run as the host user's ids (inside the container only) so exported
     # artifacts in the build volume / .deb are never host-root-owned.
-    user: "${UMR_UID:-1000}:${UMR_GID:-1000}"
+    user: "${INPUT_REMAPPER_UID:-1000}:${INPUT_REMAPPER_GID:-1000}"
 
     network_mode: none
     read_only: true
@@ -45,17 +45,17 @@ services:
       HOME: /tmp
       TMPDIR: /tmp
       # Marks in-container execution so scripts/build-deb.sh refuses host runs.
-      UMR_IN_CONTAINER: "1"
+      INPUT_REMAPPER_IN_CONTAINER: "1"
 
     volumes:
       # Source: read-only. Host tree cannot be modified by a test run.
       - ./:/src:ro
       # Build tree: named volume shadows host build/ entirely.
-      - umr_build:/src/build
+      - input_remapper_build:/src/build
 
 volumes:
   # No fixed `name:`: Compose derives it from the project (clone) name, so
   # concurrent worktrees/clones never race one shared CMake cache (B9).
-  # (The legacy shared volume can be removed with
+  # (The pre-rename legacy shared volume can be removed with
   #  `docker volume rm ubuntu-mouse-remap-build`.)
-  umr_build:
+  input_remapper_build:
