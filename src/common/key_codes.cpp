@@ -73,8 +73,15 @@ std::string trim_and_upper(std::string_view sv) {
 }  // namespace
 
 std::optional<uint16_t> key_code_from_name(std::string_view name) {
+    // Embedded NUL / control bytes must not silently truncate the name at
+    // the libevdev C-string boundary (M8).
+    for (char ch : name) {
+        if (static_cast<unsigned char>(ch) < 0x20 || ch == '\x7f') {
+            return std::nullopt;
+        }
+    }
     std::string upper = trim_and_upper(name);
-    if (upper.empty()) {
+    if (upper.empty() || upper.find('\0') != std::string::npos) {
         return std::nullopt;
     }
 
@@ -151,29 +158,41 @@ std::string format_key_combo(std::span<const uint16_t> codes) {
 }
 
 std::expected<std::vector<uint16_t>, std::string> parse_key_combo_string(std::string_view text) {
+    for (char ch : text) {
+        if ((static_cast<unsigned char>(ch) < 0x20 && ch != '\t') || ch == '\x7f' ||
+            ch == '\0') {
+            return std::unexpected("Control character in key combination string");
+        }
+    }
     std::vector<uint16_t> result;
     size_t pos = 0;
-    while (pos <= text.size()) {
+    while (true) {
         size_t next = text.find_first_of("+,", pos);
         std::string_view token =
             (next == std::string_view::npos) ? text.substr(pos) : text.substr(pos, next - pos);
         std::string normalized = trim_and_upper(token);
-        if (!normalized.empty()) {
-            auto code = key_code_from_name(normalized);
-            if (!code) {
-                return std::unexpected(std::format("Unknown key or button name: '{}'", token));
-            }
-            if (std::ranges::find(result, *code) == result.end()) {
-                result.push_back(*code);
-            }
-        } else if (next != std::string_view::npos || result.empty()) {
+        if (normalized.empty()) {
+            // Leading/trailing/doubled separators (and empty input) are
+            // rejected instead of silently tolerated (M7).
             return std::unexpected("Empty key token in combination string");
         }
+        auto code = key_code_from_name(normalized);
+        if (!code) {
+            return std::unexpected(std::format("Unknown key or button name: '{}'", token));
+        }
+        if (std::ranges::find(result, *code) != result.end()) {
+            return std::unexpected(
+                std::format("Duplicate key '{}' in combination string", normalized));
+        }
+        result.push_back(*code);
 
         if (next == std::string_view::npos) {
             break;
         }
         pos = next + 1;
+        if (pos > text.size()) {
+            break;
+        }
     }
 
     if (result.empty()) {

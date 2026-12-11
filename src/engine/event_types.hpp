@@ -25,8 +25,10 @@ struct EmittedEvent {
 };
 
 /// Fixed-capacity stack buffer for zero-allocation event emission on the hot path.
+/// Sized so a coalesced flush (one release per distinct output code, plus one
+/// SYN) always fits: distinct EV_KEY codes are bounded by KEY_MAX+1.
 struct OutputBatch {
-    static constexpr size_t kMaxEvents = 64;
+    static constexpr size_t kMaxEvents = 1024;
 
     std::array<EmittedEvent, kMaxEvents> events{};
     size_t count{0};
