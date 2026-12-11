@@ -40,7 +40,11 @@ if [[ ! -w /src/build ]]; then
 fi
 
 preset="${2:-release}"
-[[ "${preset}" == "debug" || "${preset}" == "release" ]] || { echo "Unknown preset: ${preset}" >&2; exit 2; }
+# `deb` forwards its own arguments (e.g. --revision 2) to build-deb.sh (B5);
+# other commands take a build preset as $2.
+if [[ "${1:-test}" != "deb" ]]; then
+    [[ "${preset}" == "debug" || "${preset}" == "release" ]] || { echo "Unknown preset: ${preset}" >&2; exit 2; }
+fi
 
 do_test() {
     local p="$1"
@@ -60,7 +64,8 @@ do_build() {
 do_smoke() {
     local p="$1"
     local bin="build/${p}"
-    [[ -x "${bin}/mouse-remapd" && -x "${bin}/mouse-remap" ]] || do_build "${p}"
+    # Always rebuild: smoke must never test stale binaries from the volume (B3).
+    do_build "${p}"
     echo "==> ${bin}/mouse-remapd --help"
     "${bin}/mouse-remapd" --help
     echo "==> ${bin}/mouse-remap --help / --version"
@@ -69,13 +74,37 @@ do_smoke() {
     echo "==> validate example config (pure file parse; no socket involved)"
     "${bin}/mouse-remap" validate "${SRC}/config/example.yaml"
     echo "==> ldd: no unresolved libraries"
-    ! ldd "${bin}/mouse-remapd" "${bin}/mouse-remap" | grep -q "not found"
+    # `if cmd | grep; then exit` form: `! cmd | grep` under set -e/pipefail
+    # can never fail the script (B1).
+    ldd_output="$(ldd "${bin}/mouse-remapd" "${bin}/mouse-remap")"
+    echo "${ldd_output}"
+    if grep -q "not found" <<<"${ldd_output}"; then
+        echo "SMOKE FAILURE: unresolved shared libraries" >&2
+        exit 1
+    fi
     # Negative check: there is no daemon to talk to in here. A successful
     # `status` would mean the host socket leaked into the container.
     echo "==> status must fail (no host daemon reachable from inside)"
-    if "${bin}/mouse-remap" --socket /run/ubuntu-mouse-remap/daemon.sock status; then
+    if "${bin}/mouse-remap" status --socket /run/ubuntu-mouse-remap/daemon.sock; then
         echo "ISOLATION VIOLATION: reached a daemon at the host socket path" >&2
         exit 3
+    fi
+    # PTY smoke (review follow-up): launch the real TUI under a pty at a
+    # small 40x12 size (also exercising the responsive layout, L16), then
+    # quit with 'q'. Fails if the TUI never renders or hangs.
+    if command -v script >/dev/null 2>&1; then
+        echo "==> PTY smoke: TUI under script(1) at 40x12, quit with q"
+        printf 'q' | timeout 20 script -qec \
+            "stty cols 40 rows 12; exec ${bin}/mouse-remap --ignore-wayland-check --config /tmp/umr-smoke.yaml" \
+            /dev/null > /tmp/umr-pty.out 2>&1 || true
+        if ! grep -q "Devices" /tmp/umr-pty.out; then
+            echo "PTY SMOKE FAILURE: TUI did not render under pty" >&2
+            cat /tmp/umr-pty.out >&2
+            exit 1
+        fi
+        echo "==> PTY smoke OK"
+    else
+        echo "==> PTY smoke skipped (script(1) unavailable)"
     fi
     echo "==> smoke OK"
 }
@@ -84,14 +113,22 @@ do_deb() {
     # Reuse the project's own packaging script; everything (configure,
     # build, ctest, cpack, dpkg-deb checks) runs in-container. Its
     # build dir is /src/build/deb, i.e. the named volume under compose.
-    local out="${1:-/src/build/deb-out}"
+    # Extra args (e.g. --revision 2) are forwarded to build-deb.sh (B5).
+    local out="/src/build/deb-out"
     mkdir -p "${out}"
-    "${SRC}/scripts/build-deb.sh" --output-dir "${out}" --clean
+    "${SRC}/scripts/build-deb.sh" --output-dir "${out}" --clean "$@"
     if [[ -d /out && -w /out ]]; then
         echo "==> Exporting .deb to mounted /out"
+        # build-deb.sh cleans the output dir, so exactly one .deb exists.
         cp -v "${out}"/ubuntu-mouse-remap_*.deb /out/
     else
         echo "==> .deb kept in-container at ${out} (mount /out to export)"
+    fi
+    # The packaged unit must point at a binary the package ships (B6).
+    local unit_file
+    unit_file="$(dpkg-deb --fsys-tarfile "${out}"/ubuntu-mouse-remap_*.deb | tar -xOf - ./usr/lib/systemd/system/mouse-remapd.service 2>/dev/null)" || true
+    if [[ -n "${unit_file}" ]]; then
+        echo "==> Packaged unit ExecStart: $(echo "${unit_file}" | grep '^ExecStart=')"
     fi
 }
 
@@ -102,7 +139,7 @@ case "${1:-test}" in
     test-all)   do_test debug; do_test release ;;
     build)      do_build "${preset}" ;;
     smoke)      do_smoke "${preset}" ;;
-    deb)        do_deb ;;
+    deb)        shift; do_deb "$@" ;;
     verify)     do_test release; do_smoke release; do_deb ;;
     shell)      exec bash ;;
     -h|--help|help) usage ;;

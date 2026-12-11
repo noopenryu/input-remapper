@@ -62,7 +62,16 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
-for tool in cmake ninja cpack dpkg-deb dpkg-shlibdeps; do
+# Docker-only rule (AGENTS.md): refuse to run on the host, where the real
+# mouse-remapd service runs. The container sets UMR_IN_CONTAINER=1 (see
+# compose.yaml environment); direct in-container runs inherit it.
+if [[ "${UMR_IN_CONTAINER:-}" != "1" ]]; then
+    echo "Error: build-deb.sh must run inside Docker (see docs/development.md);" >&2
+    echo "       use ./scripts/docker.sh deb instead of running it on the host." >&2
+    exit 1
+fi
+
+for tool in cmake ninja cpack dpkg-deb dpkg-shlibdeps strip; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "Error: Required tool '${tool}' not found in PATH." >&2
         exit 1
@@ -81,6 +90,8 @@ echo "==> Configuring CMake (Release, /usr, revision=${REVISION})"
 cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr \
+    -DCMAKE_INSTALL_FULL_BINDIR=/usr/bin \
+    -DUMR_UNIT_BINDIR=/usr/bin \
     -DUMR_DEB_REVISION="${REVISION}"
 
 echo "==> Building project"
@@ -91,10 +102,27 @@ if [[ "${SKIP_TESTS}" == false ]]; then
     ctest --test-dir "${BUILD_DIR}" --output-on-failure
 fi
 
+# Reproducible timestamps when git metadata is available (B10).
+if [[ -z "${SOURCE_DATE_EPOCH:-}" ]] && command -v git >/dev/null 2>&1 && \
+   git -C "${REPO_ROOT}" rev-parse --git-dir >/dev/null 2>&1; then
+    SOURCE_DATE_EPOCH="$(git -C "${REPO_ROOT}" log -1 --format=%ct 2>/dev/null || true)"
+    export SOURCE_DATE_EPOCH
+fi
+
 echo "==> Creating .deb package in ${OUTPUT_DIR}"
+# Clean stale artifacts so the directory holds exactly the new package and
+# selection below is deterministic (not newest-mtime guessing) (B4).
+rm -f "${OUTPUT_DIR}"/ubuntu-mouse-remap_*.deb
 cpack --config "${BUILD_DIR}/CPackConfig.cmake" -G DEB -B "${OUTPUT_DIR}"
 
-DEB_FILE="$(ls -t "${OUTPUT_DIR}"/ubuntu-mouse-remap_*.deb 2>/dev/null | head -n 1 || true)"
+# CPack names the file deterministically; select exactly that file (B4).
+EXPECTED_NAME="$(grep -E '^set\(CPACK_PACKAGE_FILE_NAME ' "${BUILD_DIR}/CPackConfig.cmake" | head -n 1 | sed -E 's/.*"(.*)".*/\1/' || true)"
+DEB_FILE=""
+if [[ -n "${EXPECTED_NAME}" && -f "${OUTPUT_DIR}/${EXPECTED_NAME}.deb" ]]; then
+    DEB_FILE="${OUTPUT_DIR}/${EXPECTED_NAME}.deb"
+else
+    DEB_FILE="$(ls -t "${OUTPUT_DIR}"/ubuntu-mouse-remap_*.deb 2>/dev/null | head -n 1 || true)"
+fi
 if [[ -z "${DEB_FILE}" ]]; then
     echo "Error: No .deb package found in ${OUTPUT_DIR}" >&2
     exit 1

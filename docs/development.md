@@ -13,7 +13,7 @@
 ./scripts/docker.sh --no-host-check test   # skip host snapshot check
 ```
 
-Equivalently: `docker compose run --rm umr test release`. Reset a stale build volume with `docker volume rm ubuntu-mouse-remap-build`. (`deb` runs `scripts/build-deb.sh --clean --output-dir …` in-container; the script itself also accepts `--revision`/`--skip-tests`.)
+Equivalently: `docker compose run --rm umr test release`. The build volume is per-project (Compose-derived name, so worktrees don't race one cache); reset a stale one with `docker compose down -v` or `docker volume rm <project>_umr_build`. (`deb`/`verify` run `scripts/build-deb.sh --clean --output-dir …` in-container; `./scripts/docker.sh deb --revision 2` forwards extra args through. `build-deb.sh` refuses to run on the host — it requires `UMR_IN_CONTAINER=1`, set by `compose.yaml`.)
 
 ## Isolation contract
 
@@ -29,7 +29,7 @@ Defined in `compose.yaml` + `Dockerfile` + `docker/entrypoint.sh`; do not weaken
 
 The only host write is `deb` exporting to `./dist` (gitignored). `scripts/docker.sh` also snapshots host service state (MainPID, socket/config/`/dev/uinput` inode+mtime) before/after and fails if it changed — evidence on top of the structural guarantees, not a substitute.
 
-Not run in-container: the daemon itself (needs `/dev/input` + `/dev/uinput`, intentionally absent). Engine, config, IPC, and TUI-model logic are covered device-free by `umr_tests`.
+Not run in-container: the daemon itself end-to-end (needs `/dev/input` + `/dev/uinput`, intentionally absent — that path requires a VM/host with real devices). Engine, config, IPC, device-retry, and TUI-model logic are covered device-free by `umr_tests`; the TUI itself is exercised under a PTY (40×12, exercising the responsive layout) by the smoke step in `verify`.
 
 ## Layout
 
