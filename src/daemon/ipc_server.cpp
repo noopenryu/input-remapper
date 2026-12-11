@@ -71,20 +71,32 @@ bool IpcServer::peer_authorized(int fd) {
     if (cred.gid == *gid) {
         return true;
     }
-    const passwd* pw = ::getpwuid(cred.uid);
+    return user_in_group(cred.uid, cred.gid, *gid);
+}
+
+bool IpcServer::user_in_group(uid_t uid, gid_t primary_gid, gid_t target_gid) {
+    const passwd* pw = ::getpwuid(uid);
     if (pw == nullptr || pw->pw_name == nullptr) {
         return false;
     }
+    // getgrouplist() returns the number of groups on success (not 0), and
+    // -1 with *ngroups = required size when the buffer is too small.
     std::vector<gid_t> groups(64);
     int ngroups = static_cast<int>(groups.size());
-    if (::getgrouplist(pw->pw_name, cred.gid, groups.data(), &ngroups) != 0) {
-        groups.resize(static_cast<size_t>(std::max(ngroups, 0)));
-        if (::getgrouplist(pw->pw_name, cred.gid, groups.data(), &ngroups) != 0) {
+    int ret = ::getgrouplist(pw->pw_name, primary_gid, groups.data(), &ngroups);
+    if (ret < 0) {
+        if (ngroups <= 0) {
+            return false;
+        }
+        groups.resize(static_cast<size_t>(ngroups));
+        ret = ::getgrouplist(pw->pw_name, primary_gid, groups.data(), &ngroups);
+        if (ret < 0) {
             return false;
         }
     }
-    for (int i = 0; i < ngroups; ++i) {
-        if (groups[static_cast<size_t>(i)] == *gid) return true;
+    const int count = std::min({ret, ngroups, static_cast<int>(groups.size())});
+    for (int i = 0; i < count; ++i) {
+        if (groups[static_cast<size_t>(i)] == target_gid) return true;
     }
     return false;
 }

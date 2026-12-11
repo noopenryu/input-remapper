@@ -83,6 +83,16 @@ private:
     void remove_client(int client_fd, const FdChangeCallback& on_fd_change);
     static bool send_nonblocking(int fd, std::string_view data);
     static bool peer_authorized(int fd);
+
+public:
+    /// True if user `uid` (primary group `primary_gid`) belongs to
+    /// `target_gid` according to getgrouplist(). Public for testing: a real
+    /// foreign-uid peer cannot be fabricated without root, and the old
+    /// `!= 0` success check on getgrouplist() rejected every such peer on
+    /// real hardware (it returns the group count, not 0, on success).
+    static bool user_in_group(uid_t uid, gid_t primary_gid, gid_t target_gid);
+
+private:
     void unlink_own_socket();
 };
 
