@@ -11,7 +11,7 @@
 #include <set>
 #include <utility>
 
-namespace umr {
+namespace input_remapper {
 namespace {
 
 std::string trim_copy(std::string_view sv) {
@@ -776,4 +776,4 @@ std::span<const MappingPreset> common_mapping_presets() {
     return kPresets;
 }
 
-}  // namespace umr
+}  // namespace input_remapper

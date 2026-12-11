@@ -13,7 +13,7 @@ usage() {
     cat <<'EOF'
 Usage: build-deb.sh [options]
 
-Build a Debian (.deb) package for ubuntu-mouse-remap.
+Build a Debian (.deb) package for input-remapper.
 
 Options:
   --output-dir <dir>   Output directory for the .deb package (default: dist)
@@ -63,9 +63,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 # Docker-only rule (AGENTS.md): refuse to run on the host, where the real
-# mouse-remapd service runs. The container sets UMR_IN_CONTAINER=1 (see
+# input-remapperd service runs. The container sets INPUT_REMAPPER_IN_CONTAINER=1 (see
 # compose.yaml environment); direct in-container runs inherit it.
-if [[ "${UMR_IN_CONTAINER:-}" != "1" ]]; then
+if [[ "${INPUT_REMAPPER_IN_CONTAINER:-}" != "1" ]]; then
     echo "Error: build-deb.sh must run inside Docker (see docs/development.md);" >&2
     echo "       use ./scripts/docker.sh deb instead of running it on the host." >&2
     exit 1
@@ -91,8 +91,8 @@ cmake -S "${REPO_ROOT}" -B "${BUILD_DIR}" -G Ninja \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_INSTALL_PREFIX=/usr \
     -DCMAKE_INSTALL_FULL_BINDIR=/usr/bin \
-    -DUMR_UNIT_BINDIR=/usr/bin \
-    -DUMR_DEB_REVISION="${REVISION}"
+    -DINPUT_REMAPPER_UNIT_BINDIR=/usr/bin \
+    -DINPUT_REMAPPER_DEB_REVISION="${REVISION}"
 
 echo "==> Building project"
 cmake --build "${BUILD_DIR}" --parallel
@@ -112,7 +112,7 @@ fi
 echo "==> Creating .deb package in ${OUTPUT_DIR}"
 # Clean stale artifacts so the directory holds exactly the new package and
 # selection below is deterministic (not newest-mtime guessing) (B4).
-rm -f "${OUTPUT_DIR}"/ubuntu-mouse-remap_*.deb
+rm -f "${OUTPUT_DIR}"/input-remapper_*.deb
 cpack --config "${BUILD_DIR}/CPackConfig.cmake" -G DEB -B "${OUTPUT_DIR}"
 
 # CPack names the file deterministically; select exactly that file (B4).
@@ -121,7 +121,7 @@ DEB_FILE=""
 if [[ -n "${EXPECTED_NAME}" && -f "${OUTPUT_DIR}/${EXPECTED_NAME}.deb" ]]; then
     DEB_FILE="${OUTPUT_DIR}/${EXPECTED_NAME}.deb"
 else
-    DEB_FILE="$(ls -t "${OUTPUT_DIR}"/ubuntu-mouse-remap_*.deb 2>/dev/null | head -n 1 || true)"
+    DEB_FILE="$(ls -t "${OUTPUT_DIR}"/input-remapper_*.deb 2>/dev/null | head -n 1 || true)"
 fi
 if [[ -z "${DEB_FILE}" ]]; then
     echo "Error: No .deb package found in ${OUTPUT_DIR}" >&2

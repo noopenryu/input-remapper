@@ -1,10 +1,10 @@
 # Configuration
 
-Default path: `/etc/ubuntu-mouse-remap/config.yaml` (override with `--config`). Full annotated example: [`config/example.yaml`](../config/example.yaml). Validate before reloading:
+Default path: `/etc/input-remapper/config.yaml` (override with `--config`). Full annotated example: [`config/example.yaml`](../config/example.yaml). Validate before reloading:
 
 ```bash
-mouse-remap validate /etc/ubuntu-mouse-remap/config.yaml
-mouse-remap reload          # hot-reload, no restart
+input-remapper validate /etc/input-remapper/config.yaml
+input-remapper reload          # hot-reload, no restart
 ```
 
 ```yaml

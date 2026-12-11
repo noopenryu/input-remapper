@@ -1,6 +1,6 @@
-# ubuntu-mouse-remap
+# input-remapper
 
-Kernel-level (`evdev`/`uinput`) mouse & keyboard remapping for **Ubuntu 26.04+ (Wayland)** — a C++26 daemon (`mouse-remapd`) plus a terminal UI / CLI (`mouse-remap`).
+Kernel-level (`evdev`/`uinput`) mouse & keyboard remapping for **Ubuntu 26.04+ (Wayland)** — a C++26 daemon (`input-remapperd`) plus a terminal UI / CLI (`input-remapper`).
 
 Remap any mouse button or key to a key or combination, per device:
 
@@ -21,10 +21,10 @@ Remap any mouse button or key to a key or combination, per device:
 ## Quick start
 
 ```bash
-./scripts/docker.sh deb                                    # builds dist/ubuntu-mouse-remap_<version>-<rev>_<arch>.deb
-sudo apt install ./dist/ubuntu-mouse-remap_*.deb
+./scripts/docker.sh deb                                    # builds dist/input-remapper_<version>-<rev>_<arch>.deb
+sudo apt install ./dist/input-remapper_*.deb
 sudo usermod -aG input "$USER"                            # then log out/in
-mouse-remap                                               # open the TUI
+input-remapper                                               # open the TUI
 ```
 
 Manual install, permissions, update/uninstall: **[docs/install.md](docs/install.md)**.

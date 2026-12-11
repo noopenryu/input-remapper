@@ -12,7 +12,7 @@
 struct udev;
 struct udev_monitor;
 
-namespace umr {
+namespace input_remapper {
 
 struct DaemonOptions {
     std::string config_path{kDefaultConfigPath};
@@ -58,4 +58,4 @@ private:
     void cleanup() noexcept;
 };
 
-}  // namespace umr
+}  // namespace input_remapper

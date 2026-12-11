@@ -7,17 +7,17 @@
 #include <print>
 #include <string_view>
 
-#ifndef UMR_VERSION
-#define UMR_VERSION "0.1.0"
+#ifndef INPUT_REMAPPER_VERSION
+#define INPUT_REMAPPER_VERSION "0.1.0"
 #endif
 
-namespace umr {
+namespace input_remapper {
 namespace {
 
 void print_help() {
     std::println(
-        "Usage: mouse-remap [COMMAND] [OPTIONS]\n\n"
-        "Terminal UI & CLI for ubuntu-mouse-remap (Ubuntu Wayland evdev/uinput).\n\n"
+        "Usage: input-remapper [COMMAND] [OPTIONS]\n\n"
+        "Terminal UI & CLI for input-remapper (Ubuntu Wayland evdev/uinput).\n\n"
         "Commands:\n"
         "  tui (default)              Launch interactive Terminal UI\n"
         "  devices                    List physical input devices seen by daemon\n"
@@ -72,7 +72,7 @@ int run_cli(const std::vector<std::string>& args) {
             return 0;
         }
         if (arg == "--version") {
-            std::println("ubuntu-mouse-remap {}", UMR_VERSION);
+            std::println("input-remapper {}", INPUT_REMAPPER_VERSION);
             return 0;
         }
         if (arg == "--ignore-wayland-check") {
@@ -208,8 +208,8 @@ int run_cli(const std::vector<std::string>& args) {
         return 0;
     }
 
-    std::println(stderr, "Unknown command '{}'. Run 'mouse-remap --help' for usage.", command);
+    std::println(stderr, "Unknown command '{}'. Run 'input-remapper --help' for usage.", command);
     return 1;
 }
 
-}  // namespace umr
+}  // namespace input_remapper

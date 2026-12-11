@@ -6,7 +6,7 @@
 #include <string_view>
 #include <vector>
 
-namespace umr::ipc {
+namespace input_remapper::ipc {
 
 struct DaemonStatus {
     bool paused{false};
@@ -81,4 +81,4 @@ std::expected<MonitorEvent, std::string> decode_monitor_event(std::string_view l
 /// Replaces tabs and newlines in fields to preserve line-based framing.
 std::string sanitize_field(std::string_view text);
 
-}  // namespace umr::ipc
+}  // namespace input_remapper::ipc

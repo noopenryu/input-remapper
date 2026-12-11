@@ -13,9 +13,9 @@
 #include <thread>
 #include <vector>
 
-namespace umr {
+namespace input_remapper {
 
-/// Unix domain socket client for communicating with mouse-remapd.
+/// Unix domain socket client for communicating with input-remapperd.
 class IpcClient {
 public:
     explicit IpcClient(std::string socket_path = std::string(kDefaultSocketPath));
@@ -85,4 +85,4 @@ private:
         int timeout_ms = 3000);
 };
 
-}  // namespace umr
+}  // namespace input_remapper

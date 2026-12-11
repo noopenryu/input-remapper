@@ -13,24 +13,24 @@ case "$1" in
 esac
 
 if [ "$1" = "purge" ]; then
-    rm -rf /etc/ubuntu-mouse-remap
+    rm -rf /etc/input-remapper
     # Only remove the runtime dir when no daemon is using it (B7); a
     # still-running daemon owns its socket directory.
     RUNNING=""
     if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-        if systemctl is-active --quiet mouse-remapd.service; then
+        if systemctl is-active --quiet input-remapperd.service; then
             RUNNING=1
         fi
     fi
     if [ -z "$RUNNING" ]; then
-        rm -rf /run/ubuntu-mouse-remap
+        rm -rf /run/input-remapper
     fi
     # Remove the dedicated service user created by postinst, if present.
-    if id ubuntu-mouse-remap >/dev/null 2>&1; then
+    if id input-remapper >/dev/null 2>&1; then
         if command -v deluser >/dev/null 2>&1; then
-            deluser ubuntu-mouse-remap >/dev/null 2>&1 || true
+            deluser input-remapper >/dev/null 2>&1 || true
         elif command -v userdel >/dev/null 2>&1; then
-            userdel ubuntu-mouse-remap >/dev/null 2>&1 || true
+            userdel input-remapper >/dev/null 2>&1 || true
         fi
     fi
 fi

@@ -9,7 +9,7 @@
 #include <linux/input-event-codes.h>
 #include <vector>
 
-namespace umr {
+namespace input_remapper {
 
 /// High-performance, zero-allocation-per-event input remapping state machine.
 /// One instance corresponds to one physical input device.
@@ -90,4 +90,4 @@ private:
     void release_active_for(uint16_t code, OutputBatch& out) noexcept;
 };
 
-}  // namespace umr
+}  // namespace input_remapper

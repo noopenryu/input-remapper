@@ -4,7 +4,7 @@
 #include <format>
 #include <set>
 
-namespace umr::ipc {
+namespace input_remapper::ipc {
 namespace {
 
 /// Trims only trailing CR/LF (line terminators). Trailing spaces are data
@@ -286,4 +286,4 @@ std::expected<MonitorEvent, std::string> decode_monitor_event(std::string_view l
     return MonitorEvent{std::string(parts[0]), std::string(parts[1]), std::string(parts[2])};
 }
 
-}  // namespace umr::ipc
+}  // namespace input_remapper::ipc

@@ -4,7 +4,7 @@
 
 #include <algorithm>
 
-namespace umr {
+namespace input_remapper {
 
 RemapEngine::RemapEngine() {
     single_trigger_lookup_.fill(kRuleNone);
@@ -302,4 +302,4 @@ void RemapEngine::flush_active(OutputBatch& out) {
     // physical_pressed_ intentionally preserved (see header).
 }
 
-}  // namespace umr
+}  // namespace input_remapper

@@ -16,7 +16,7 @@
 #include <unistd.h>
 #include <yaml-cpp/yaml.h>
 
-namespace umr {
+namespace input_remapper {
 namespace {
 
 constexpr size_t kMaxConfigBytes = 1u << 20;  // 1 MiB hard cap on config reads
@@ -697,4 +697,4 @@ std::expected<void, std::string> save_config_atomic(const std::filesystem::path&
     return {};
 }
 
-}  // namespace umr
+}  // namespace input_remapper

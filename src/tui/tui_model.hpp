@@ -13,7 +13,7 @@
 #include <string_view>
 #include <vector>
 
-namespace umr {
+namespace input_remapper {
 
 enum class DeviceHardwareStatus {
     Offline,
@@ -177,4 +177,4 @@ private:
 
 [[nodiscard]] std::span<const MappingPreset> common_mapping_presets();
 
-}  // namespace umr
+}  // namespace input_remapper

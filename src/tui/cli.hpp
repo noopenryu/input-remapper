@@ -3,9 +3,9 @@
 #include <string>
 #include <vector>
 
-namespace umr {
+namespace input_remapper {
 
-/// Runs the mouse-remap CLI / TUI entry point.
+/// Runs the input-remapper CLI / TUI entry point.
 int run_cli(const std::vector<std::string>& args);
 
-}  // namespace umr
+}  // namespace input_remapper

@@ -13,7 +13,7 @@
 #include <unistd.h>
 #include <utility>
 
-namespace umr {
+namespace input_remapper {
 namespace {
 
 constexpr size_t kMaxRxBufferBytes = 65536;
@@ -601,4 +601,4 @@ std::expected<void, std::string> IpcClient::StreamSession::start_monitor(
         std::move(on_error));
 }
 
-}  // namespace umr
+}  // namespace input_remapper

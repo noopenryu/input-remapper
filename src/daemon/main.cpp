@@ -8,15 +8,15 @@
 #include <string_view>
 #include <vector>
 
-#ifndef UMR_VERSION
-#define UMR_VERSION "0.1.0"
+#ifndef INPUT_REMAPPER_VERSION
+#define INPUT_REMAPPER_VERSION "0.1.0"
 #endif
 
 namespace {
 
 void print_help() {
     std::println(
-        "Usage: mouse-remapd [OPTIONS]\n\n"
+        "Usage: input-remapperd [OPTIONS]\n\n"
         "High-performance evdev/uinput input remapping daemon for Ubuntu Wayland.\n\n"
         "Options:\n"
         "  --config <path>    Path to YAML config file (default: {})\n"
@@ -25,7 +25,7 @@ void print_help() {
         "  --verbose          Enable debug logging\n"
         "  --version          Show version and exit\n"
         "  -h, --help         Show this help message and exit",
-        umr::kDefaultConfigPath, umr::kDefaultSocketPath);
+        input_remapper::kDefaultConfigPath, input_remapper::kDefaultSocketPath);
 }
 
 bool starts_option(std::string_view s) { return s.size() > 1 && s.front() == '-'; }
@@ -34,7 +34,7 @@ bool starts_option(std::string_view s) { return s.size() > 1 && s.front() == '-'
 
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
-    umr::DaemonOptions opts;
+    input_remapper::DaemonOptions opts;
     std::vector<std::string_view> args(argv + 1, argv + argc);
     for (size_t i = 0; i < args.size(); ++i) {
         std::string_view arg = args[i];
@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (arg == "--version") {
-            std::println("mouse-remapd {}", UMR_VERSION);
+            std::println("input-remapperd {}", INPUT_REMAPPER_VERSION);
             return 0;
         }
         if (arg == "--foreground") {
@@ -76,21 +76,21 @@ int main(int argc, char** argv) {
         }
     }
 
-    umr::set_log_level(opts.verbose ? umr::LogLevel::Debug : umr::LogLevel::Info);
-    umr::set_systemd_mode(!opts.foreground);
+    input_remapper::set_log_level(opts.verbose ? input_remapper::LogLevel::Debug : input_remapper::LogLevel::Info);
+    input_remapper::set_systemd_mode(!opts.foreground);
 
     try {
-        umr::DaemonApp app(opts);
+        input_remapper::DaemonApp app(opts);
         if (auto res = app.init(); !res) {
-            umr::log_error("Initialization failed: {}", res.error());
+            input_remapper::log_error("Initialization failed: {}", res.error());
             return 1;
         }
         return app.run();
     } catch (const std::exception& e) {
-        umr::log_error("Fatal exception: {}", e.what());
+        input_remapper::log_error("Fatal exception: {}", e.what());
         return 1;
     } catch (...) {
-        umr::log_error("Fatal unknown exception");
+        input_remapper::log_error("Fatal unknown exception");
         return 1;
     }
 }

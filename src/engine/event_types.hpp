@@ -6,7 +6,7 @@
 #include <linux/input-event-codes.h>
 #include <span>
 
-namespace umr {
+namespace input_remapper {
 
 struct InputEvent {
     uint16_t type{};
@@ -52,4 +52,4 @@ struct OutputBatch {
     }
 };
 
-}  // namespace umr
+}  // namespace input_remapper

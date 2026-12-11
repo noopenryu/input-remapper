@@ -4,7 +4,7 @@
 #include <format>
 #include <string_view>
 
-namespace umr {
+namespace input_remapper {
 
 enum class LogLevel : uint8_t {
     Debug = 0,
@@ -53,4 +53,4 @@ void log_error(std::format_string<Args...> fmt, Args&&... args) {
     }
 }
 
-}  // namespace umr
+}  // namespace input_remapper

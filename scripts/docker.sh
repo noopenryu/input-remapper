@@ -6,7 +6,7 @@
 #
 # Around the run it takes a read-only snapshot of the host service
 # state (MainPID, socket/config/device inodes+mtimes) and compares it
-# afterwards, failing if the host mouse-remapd was disturbed.
+# afterwards, failing if the host daemon service was disturbed.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,21 +45,26 @@ COMMAND="${1:-test}"
 command -v docker >/dev/null 2>&1 || { echo "Error: docker not found in PATH" >&2; exit 1; }
 docker compose version >/dev/null 2>&1 || { echo "Error: 'docker compose' plugin not available" >&2; exit 1; }
 
-export UMR_UID="${UMR_UID:-$(id -u)}"
-export UMR_GID="${UMR_GID:-$(id -g)}"
+export INPUT_REMAPPER_UID="${INPUT_REMAPPER_UID:-$(id -u)}"
+export INPUT_REMAPPER_GID="${INPUT_REMAPPER_GID:-$(id -g)}"
 # Running under sudo would map UID 0 into the container and poison the build
 # volume with root-owned objects (B12); refuse instead mis-mapping silently.
-if [[ "${UMR_UID}" == "0" ]]; then
+if [[ "${INPUT_REMAPPER_UID}" == "0" ]]; then
     echo "Error: refusing to run with UID 0 (sudo); run as your normal user." >&2
     exit 1
 fi
 
 # --- read-only host snapshot (no service is started/stopped/touched) ---
 snapshot() {
+    # Watch both names: a host still running the pre-rename mouse-remapd
+    # service must be protected until it is migrated to input-remapperd.
     if command -v systemctl >/dev/null 2>&1; then
+        systemctl show input-remapperd -p MainPID -p ActiveState -p SubState -p NRestarts 2>/dev/null || echo "input-remapperd: absent"
         systemctl show mouse-remapd -p MainPID -p ActiveState -p SubState -p NRestarts 2>/dev/null || echo "mouse-remapd: absent"
     fi
     stat -c '%n inode=%i mtime=%y size=%s mode=%a' \
+        /run/input-remapper/daemon.sock \
+        /etc/input-remapper/config.yaml \
         /run/ubuntu-mouse-remap/daemon.sock \
         /etc/ubuntu-mouse-remap/config.yaml \
         /dev/uinput 2>/dev/null || true
@@ -78,9 +83,9 @@ COMPOSE_EXTRA=()
 if [[ "${COMMAND}" == "deb" ]]; then
     mkdir -p "${REPO_ROOT}/dist"
     # Forward extra args (e.g. --revision 2) into the container (B5).
-    COMPOSE_EXTRA=(run --rm -v "${REPO_ROOT}/dist:/out" umr deb "$@")
+    COMPOSE_EXTRA=(run --rm -v "${REPO_ROOT}/dist:/out" input-remapper deb "$@")
 else
-    COMPOSE_EXTRA=(run --rm umr "${COMMAND}" "$@")
+    COMPOSE_EXTRA=(run --rm input-remapper "${COMMAND}" "$@")
 fi
 
 echo "==> docker compose ${COMPOSE_EXTRA[*]}"
@@ -94,7 +99,7 @@ if [[ "${HOST_CHECK}" == true ]]; then
     echo "==> Host snapshot (after)"
     echo "${AFTER}"
     if [[ "${BEFORE}" != "${AFTER}" ]]; then
-        echo "ERROR: host mouse-remapd state changed during the Docker run!" >&2
+        echo "ERROR: host daemon service state changed during the Docker run!" >&2
         echo "       (If you restarted it yourself concurrently, re-run.)" >&2
         exit 3
     fi

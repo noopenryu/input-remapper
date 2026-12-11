@@ -1,4 +1,4 @@
-### Ubuntu mouse-remap
+### input-remapper
 Re-map input device events on kernel level (evdev/uinput).
 
 ### Features
@@ -13,6 +13,6 @@ Re-map input device events on kernel level (evdev/uinput).
 - Focus on performance and stability.
 
 ### Build & test (Docker only)
-- All build/test/package/verify must run inside Docker via `./scripts/docker.sh` (`test`/`verify`/`deb`); never build or install deps on the host, where the real `mouse-remapd` service runs.
+- All build/test/package/verify must run inside Docker via `./scripts/docker.sh` (`test`/`verify`/`deb`); never build or install deps on the host, where the real `input-remapperd` service runs.
 - Isolation contract: see `docs/development.md` + `compose.yaml` — no network, no devices (`/dev/input`, `/dev/uinput`), no host socket/config mounts, read-only source, build tree in a named volume. Do not weaken it (no `privileged`, no host mounts).
 - Docs layout: `README.md` is a slim landing page only; user docs live in `docs/` (`install.md`, `usage.md`, `configuration.md`, `development.md`). Keep them concise — don't grow the README back.
