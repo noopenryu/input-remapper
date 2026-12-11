@@ -44,6 +44,8 @@ services:
     environment:
       HOME: /tmp
       TMPDIR: /tmp
+      # Marks in-container execution so scripts/build-deb.sh refuses host runs.
+      UMR_IN_CONTAINER: "1"
 
     volumes:
       # Source: read-only. Host tree cannot be modified by a test run.
@@ -52,5 +54,8 @@ services:
       - umr_build:/src/build
 
 volumes:
+  # No fixed `name:`: Compose derives it from the project (clone) name, so
+  # concurrent worktrees/clones never race one shared CMake cache (B9).
+  # (The legacy shared volume can be removed with
+  #  `docker volume rm ubuntu-mouse-remap-build`.)
   umr_build:
-    name: ubuntu-mouse-remap-build

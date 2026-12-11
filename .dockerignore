@@ -4,7 +4,11 @@
 .git/
 .cache/
 build/
+build-*/
 dist/
+.env
+CMakeUserPresets.json
+REVIEW.md
 *.deb
 compile_commands.json
 CMakeCache.txt

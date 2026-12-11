@@ -4,7 +4,12 @@ set -e
 case "$1" in
     remove|deconfigure)
         if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-            systemctl disable --now mouse-remapd.service || true
+            # Stop first, then disable; surface failures instead of leaving
+            # an orphaned daemon or a dangling enable symlink behind (B7).
+            if systemctl is-active --quiet mouse-remapd.service; then
+                systemctl stop mouse-remapd.service
+            fi
+            systemctl disable mouse-remapd.service
         fi
         ;;
 esac

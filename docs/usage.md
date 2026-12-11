@@ -13,7 +13,9 @@ mouse-remap pause | resume       # bypass / re-enable remapping
 mouse-remap --help               # all options (--socket, --ignore-wayland-check)
 ```
 
-`devices`, `status`, `reload`, `pause`, `resume` talk to the daemon over `/run/ubuntu-mouse-remap/daemon.sock` (`--socket` to override); `validate` is offline.
+`devices`, `status`, `reload`, `pause`, `resume` talk to the daemon over `/run/ubuntu-mouse-remap/daemon.sock` (`--socket` to override); `validate` is offline. Options may come before or after the command (`mouse-remap status --socket <path>`).
+
+`reload` re-reads the daemon's configured config file. `--config` on `reload` is only accepted when it names that same file — the daemon refuses arbitrary paths over IPC and never repoints itself at a new path. Daemon flags: `mouse-remapd --config/--socket/--foreground/--verbose/--version`.
 
 ## TUI keybindings
 

@@ -3,38 +3,58 @@ set -e
 
 case "$1" in
     configure)
+        FRESH_INSTALL=""
+        if [ -z "${2:-}" ]; then
+            FRESH_INSTALL=1
+        fi
+
+        # Dedicated unprivileged service user (H10). The daemon reaches
+        # devices via SupplementaryGroups=input, not by running as root.
+        if ! id ubuntu-mouse-remap >/dev/null 2>&1; then
+            useradd --system --no-create-home --shell /usr/sbin/nologin \
+                ubuntu-mouse-remap || \
+            adduser --system --no-create-home --disabled-password \
+                ubuntu-mouse-remap
+        fi
+
         mkdir -p /etc/ubuntu-mouse-remap
+        # Seed the example config only on fresh install (or when a config
+        # is first created), never resurrect a deliberately deleted one
+        # on upgrade (B7).
+        SEEDED=""
         if [ ! -f /etc/ubuntu-mouse-remap/config.yaml ] && [ -f /usr/share/ubuntu-mouse-remap/example.yaml ]; then
             cp /usr/share/ubuntu-mouse-remap/example.yaml /etc/ubuntu-mouse-remap/config.yaml
+            SEEDED=1
         fi
 
         if getent group input >/dev/null 2>&1; then
-            chown root:input /etc/ubuntu-mouse-remap
-            chmod 2775 /etc/ubuntu-mouse-remap
-            if [ -f /etc/ubuntu-mouse-remap/config.yaml ]; then
-                chown root:input /etc/ubuntu-mouse-remap/config.yaml
-                chmod 664 /etc/ubuntu-mouse-remap/config.yaml
+            # Only impose ownership/mode on fresh installs and newly seeded
+            # files; never clobber an admin's deliberate permissions on upgrade.
+            if [ -n "$FRESH_INSTALL" ] || [ -n "$SEEDED" ]; then
+                chown root:input /etc/ubuntu-mouse-remap
+                chmod 2775 /etc/ubuntu-mouse-remap
+                if [ -f /etc/ubuntu-mouse-remap/config.yaml ]; then
+                    chown root:input /etc/ubuntu-mouse-remap/config.yaml
+                    chmod 664 /etc/ubuntu-mouse-remap/config.yaml
+                fi
             fi
+        else
+            echo "WARNING: group 'input' not found; device access will fail until it exists." >&2
         fi
 
         if command -v udevadm >/dev/null 2>&1; then
-            udevadm control --reload-rules >/dev/null 2>&1 || true
-            udevadm trigger /dev/uinput >/dev/null 2>&1 || true
+            udevadm control --reload-rules >/dev/null 2>&1 || \
+                echo "WARNING: udevadm control --reload-rules failed" >&2
         fi
 
-        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-            systemctl daemon-reload || true
-            if [ -z "${2:-}" ]; then
-                systemctl enable mouse-remapd.service || true
-                systemctl restart mouse-remapd.service || true
-            else
-                systemctl try-restart mouse-remapd.service || true
-            fi
-        fi
-
+        # Legacy manual-install warning BEFORE any service (re)start (B7):
+        # a unit in /usr/local/lib/systemd/system shadows this package's
+        # unit, so restarting would bounce the legacy daemon.
+        LEGACY_SHADOW=""
         if [ -e /usr/local/bin/mouse-remap ] || [ -e /usr/local/bin/mouse-remapd ] || \
            [ -e /usr/local/lib/systemd/system/mouse-remapd.service ] || \
            [ -e /usr/local/lib/udev/rules.d/99-ubuntu-mouse-remap.rules ]; then
+            LEGACY_SHADOW=1
             echo "" >&2
             echo "WARNING: Legacy manual install files in /usr/local shadow the .deb package in \$PATH and systemd:" >&2
             for p in /usr/local/bin/mouse-remap /usr/local/bin/mouse-remapd \
@@ -48,6 +68,26 @@ case "$1" in
             echo "  sudo rm -f /usr/local/bin/mouse-remap /usr/local/bin/mouse-remapd /usr/local/lib/systemd/system/mouse-remapd.service /usr/local/lib/udev/rules.d/99-ubuntu-mouse-remap.rules" >&2
             echo "  sudo systemctl daemon-reload && sudo systemctl reenable --now mouse-remapd.service && sudo systemctl restart mouse-remapd.service" >&2
             echo "" >&2
+        fi
+
+        if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+            systemctl daemon-reload
+            if [ -n "$LEGACY_SHADOW" ]; then
+                echo "NOTE: not (re)starting mouse-remapd.service while legacy files shadow it; see warning above." >&2
+            elif [ -n "$FRESH_INSTALL" ]; then
+                # Fail the install loudly if the daemon cannot start,
+                # instead of reporting success over a dead service (B7).
+                systemctl enable mouse-remapd.service
+                systemctl start mouse-remapd.service
+            else
+                # Upgrade: restart only if it was running; a deliberately
+                # stopped service stays stopped.
+                if systemctl is-active --quiet mouse-remapd.service; then
+                    systemctl restart mouse-remapd.service
+                fi
+                systemctl enable mouse-remapd.service >/dev/null 2>&1 || \
+                    echo "WARNING: could not enable mouse-remapd.service" >&2
+            fi
         fi
 
         echo "NOTE: To use the 'mouse-remap' TUI without sudo, add your user to the 'input' group:"

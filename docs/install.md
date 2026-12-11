@@ -12,7 +12,7 @@ sudo apt install ./dist/ubuntu-mouse-remap_*.deb
 sudo usermod -aG input "$USER"
 ```
 
-The package seeds `/etc/ubuntu-mouse-remap/config.yaml` from the example (only if absent, `root:input` `2775`/`664`), reloads udev, and enables/starts `mouse-remapd`.
+The package seeds `/etc/ubuntu-mouse-remap/config.yaml` from the example (only on fresh install if absent, `root:input` `2775`/`664`; existing admin permissions are left untouched on upgrade), creates the unprivileged `ubuntu-mouse-remap` service user, reloads udev, and enables/starts `mouse-remapd`. The daemon runs as that user with `SupplementaryGroups=input` — not as root.
 
 > Coming from a manual `/usr/local` install? Remove it first (see *Uninstall — manual*), or it shadows the `.deb` in `$PATH` and systemd. `postinst` warns about this.
 
@@ -21,10 +21,13 @@ The package seeds `/etc/ubuntu-mouse-remap/config.yaml` from the example (only i
 ```bash
 sudo apt-get update && sudo apt-get install -y \
   build-essential cmake ninja-build pkg-config dpkg-dev \
-  libevdev-dev libudev-dev libyaml-cpp-dev libftxui-dev libsystemd-dev catch2
+  libevdev-dev libudev-dev libyaml-cpp-dev libftxui-dev libsystemd-dev libcatch2-dev
 
 cmake --preset release && cmake --build --preset release
 sudo cmake --install build/release --prefix /usr/local
+# Note: install-time --prefix does not rewrite the systemd unit. When
+# installing to a prefix other than the configure-time one, reconfigure
+# with -DUMR_UNIT_BINDIR=<prefix>/bin (the .deb build pins /usr/bin).
 
 sudo mkdir -p /etc/ubuntu-mouse-remap
 sudo cp /usr/local/share/ubuntu-mouse-remap/example.yaml /etc/ubuntu-mouse-remap/config.yaml

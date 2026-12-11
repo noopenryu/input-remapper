@@ -12,7 +12,7 @@ Remap any mouse button or key to a key or combination, per device:
 
 ## Features
 
-- **Hot path:** single-threaded `epoll`, O(1) lookup, zero heap allocation per event.
+- **Hot path:** single-threaded `epoll`, O(1) lookup; the engine's per-event path makes no heap allocations (capture/monitor streaming does allocate per event).
 - **Multi-device:** simultaneous mice/keyboards, USB/Bluetooth hotplug (`libudev`).
 - **Flexible rules:** button/key/combination → key/combination, in `hold` or `tap` mode.
 - **TUI + CLI:** edit profiles, capture live input, monitor events, hot-reload — no daemon restart.
@@ -21,7 +21,8 @@ Remap any mouse button or key to a key or combination, per device:
 ## Quick start
 
 ```bash
-sudo apt install ./ubuntu-mouse-remap_0.1.0-1_amd64.deb   # or build one: ./scripts/docker.sh deb
+./scripts/docker.sh deb                                    # builds dist/ubuntu-mouse-remap_<version>-<rev>_<arch>.deb
+sudo apt install ./dist/ubuntu-mouse-remap_*.deb
 sudo usermod -aG input "$USER"                            # then log out/in
 mouse-remap                                               # open the TUI
 ```
