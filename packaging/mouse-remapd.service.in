@@ -24,7 +24,12 @@ RuntimeDirectory=ubuntu-mouse-remap
 RuntimeDirectoryMode=0751
 # Hardening (B13). AF_NETLINK is for udev/libudev; AF_UNIX for IPC/sd_notify.
 RestrictAddressFamilies=AF_UNIX AF_NETLINK
-DeviceAllow=/dev/input/event* rwm /dev/uinput rwm
+# NOTE: wildcards are not supported in device-node path specs (the old
+# "/dev/input/event*" matched nothing and eBPF denied every event node,
+# leaving the daemon with zero devices). "char-input" is the device-group
+# form (major 13, /proc/devices) and covers current *and* hotplugged nodes.
+DeviceAllow=char-input rwm
+DeviceAllow=/dev/uinput rwm
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
 ProtectKernelLogs=yes

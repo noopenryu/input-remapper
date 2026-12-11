@@ -11,6 +11,8 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <grp.h>
+#include <pwd.h>
 #include <filesystem>
 #include <format>
 #include <mutex>
@@ -580,4 +582,38 @@ TEST_CASE("IpcServer refuses non-socket paths and live-instance hijack (H8)", "[
     first.stop();
     REQUIRE(std::filesystem::exists(sock.path()));
     REQUIRE_FALSE(std::filesystem::is_socket(sock.path()));
+}
+
+TEST_CASE("IpcServer::user_in_group accepts a real supplementary-group member (real-device regression)",
+          "[ipc][server]") {
+    // Regression: getgrouplist() returns the group *count* (>0) on success.
+    // The old `!= 0` check treated that as failure, so on real hardware
+    // every input-group user was rejected at IPC connect (daemon ran as
+    // its service user; the TUI user matched neither uid nor the broken
+    // group path). In-container tests run as one uid and never hit it.
+    const uid_t uid = ::getuid();
+    const gid_t primary = ::getgid();
+    REQUIRE(umr::IpcServer::user_in_group(uid, primary, primary));
+
+    // Negative: a gid outside the user's group list must be rejected.
+    // Pick by scanning upward from 60000 using the same libc call.
+    gid_t nonmember = 60000;
+    for (;; ++nonmember) {
+        bool member = (nonmember == primary);
+        if (const passwd* pw = ::getpwuid(uid); pw != nullptr && !member) {
+            std::vector<gid_t> groups(64);
+            int n = static_cast<int>(groups.size());
+            int ret = ::getgrouplist(pw->pw_name, primary, groups.data(), &n);
+            if (ret < 0) break;
+            // (only the first buffer's worth is consulted; >64 groups is
+            // not a realistic test-user shape)
+            for (int i = 0; i < std::min(ret, n); ++i) {
+                if (groups[static_cast<size_t>(i)] == nonmember) member = true;
+            }
+        }
+        if (!member) break;
+    }
+    REQUIRE_FALSE(umr::IpcServer::user_in_group(uid, primary, nonmember));
+    // Unknown uid must fail closed.
+    REQUIRE_FALSE(umr::IpcServer::user_in_group(static_cast<uid_t>(-1), primary, primary));
 }
