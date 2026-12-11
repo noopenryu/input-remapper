@@ -30,11 +30,25 @@ public:
     /// Creates a dedicated virtual mouse emitter (BTN_LEFT..BTN_TASK + REL_X/Y/WHEEL).
     static std::expected<UinputDevice, std::string> create_virtual_mouse();
 
-    void emit(uint16_t type, uint16_t code, int32_t value) noexcept;
-    void sync() noexcept;
+    /// Returns false when the uinput write failed (M19: callers must not
+    /// silently lose events, releases included, without a trace).
+    bool emit(uint16_t type, uint16_t code, int32_t value) noexcept;
+    bool sync() noexcept;
 
     [[nodiscard]] bool valid() const noexcept { return uidev_ != nullptr; }
     [[nodiscard]] std::string devnode() const;
+
+    /// The /dev/uinput fd backing this device (-1 if invalid). Kernel-to-user
+    /// events (EV_LED/EV_SW written by the compositor, M21) are read from it.
+    [[nodiscard]] int event_fd() const noexcept;
+
+    /// Makes event_fd() non-blocking so it can be polled harmlessly.
+    /// Returns false on failure. Emits already tolerate write errors (M19).
+    bool enable_event_reading() noexcept;
+
+    /// Reads one pending kernel-originated event. Returns false when none
+    /// is pending (EAGAIN), on EOF, or when the device is invalid.
+    bool read_kernel_event(InputEvent& out) noexcept;
 
 private:
     libevdev* tmpl_{nullptr};

@@ -369,6 +369,7 @@ TEST_CASE("IpcServer and IpcClient end-to-end streaming and dead-client cleanup"
         } else {
             std::erase(client_fds, fd);
         }
+        return true;
     };
     auto cmd_cb = [&](const umr::ipc::Command& cmd, int cfd) -> std::string {
         if (cmd.kind == umr::ipc::CommandKind::CaptureStart) {

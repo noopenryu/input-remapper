@@ -6,6 +6,7 @@
 #include <expected>
 #include <libevdev/libevdev.h>
 #include <string>
+#include <vector>
 
 namespace umr {
 
@@ -40,12 +41,25 @@ public:
     /// Returns true if any EV_KEY code is currently held down.
     [[nodiscard]] bool any_key_pressed() const;
 
+    /// All EV_KEY codes the kernel currently reports as pressed (L12: used
+    /// to reconcile state for keys pressed in the grab race window).
+    [[nodiscard]] std::vector<uint16_t> pressed_key_codes() const;
+
+    [[nodiscard]] bool writable() const noexcept { return writable_; }
+    [[nodiscard]] bool has_event_code(unsigned int type, unsigned int code) const noexcept;
+
+    /// Writes one event to the physical device (EV_LED/EV_SND/EV_SW mirroring,
+    /// M21). Returns false when not opened writable or the write fails.
+    bool write_event(uint16_t type, uint16_t code, int32_t value) noexcept;
+
     /// Waits up to timeout_ms for held keys to release, then acquires EVIOCGRAB.
     std::expected<void, std::string> grab_safe(uint32_t timeout_ms);
     void ungrab();
 
     /// Reads all pending events, handling SYN_DROPPED sync frames.
-    /// Returns false if the device was disconnected (-ENODEV).
+    /// Returns false on disconnect-class errors (-ENODEV/-EIO and other
+    /// non-EINTR/EAGAIN read failures); the SYN_DROPPED event itself is
+    /// never forwarded downstream — libevdev's sync resync events are (M31).
     template <typename Callback>
     bool read_events(Callback&& cb);
 
@@ -54,6 +68,7 @@ private:
     libevdev* dev_{nullptr};
     std::string path_;
     bool grabbed_{false};
+    bool writable_{false};
 
     void close_resources() noexcept;
 };
@@ -70,11 +85,16 @@ bool EvdevDevice::read_events(Callback&& cb) {
         int rc = libevdev_next_event(dev_, flags, &ev);
         if (rc == LIBEVDEV_READ_STATUS_SYNC) {
             flags = LIBEVDEV_READ_FLAG_SYNC;
-            cb(InputEvent{ev.type, ev.code, ev.value});
+            if (!(ev.type == EV_SYN && ev.code == SYN_DROPPED)) {
+                cb(InputEvent{ev.type, ev.code, ev.value});
+            }
             continue;
         }
         if (rc == LIBEVDEV_READ_STATUS_SUCCESS) {
             flags = LIBEVDEV_READ_FLAG_NORMAL;
+            if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+                continue;  // never forward SYN_DROPPED as a normal event (M31)
+            }
             cb(InputEvent{ev.type, ev.code, ev.value});
             continue;
         }
