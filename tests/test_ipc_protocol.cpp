@@ -97,6 +97,12 @@ TEST_CASE("sanitize_field strips ESC/control bytes; trailing spaces survive (M9/
     REQUIRE(clean.find('\t') == std::string::npos);
     REQUIRE(clean.find('\n') == std::string::npos);
 
+    // UTF-8 C1 control (e.g. 8-bit CSI U+009B = 0xC2 0x9B) is stripped while
+    // valid multibyte UTF-8 characters (e.g. Café) survive (M6).
+    std::string c1_dirty = "Caf\xc3\xa9\xc2\x9b" "2J";
+    std::string c1_clean = input_remapper::ipc::sanitize_field(c1_dirty);
+    REQUIRE(c1_clean == "Caf\xc3\xa9 2J");
+
     input_remapper::ipc::DaemonStatus st{false, "/etc/some path/config.yaml ", 1, 0, 0};
     auto wire = input_remapper::ipc::encode_status(st);
     auto dec = input_remapper::ipc::decode_status(wire);

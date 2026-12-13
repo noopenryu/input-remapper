@@ -7,6 +7,7 @@
 #include <bitset>
 #include <cstdint>
 #include <linux/input-event-codes.h>
+#include <span>
 #include <vector>
 
 namespace input_remapper {
@@ -35,6 +36,16 @@ public:
 
     /// Processes one kernel input event and appends resulting events to `out`.
     void process(const InputEvent& in, OutputBatch& out);
+
+    /// Reconciles physically held keys after rule reload or initial grab:
+    /// - Syncs physical_pressed_ to `held_codes`.
+    /// - Matches chords at most once (consuming members) and activates remaining
+    ///   single Hold rules; Tap triggers are marked swallowed without re-firing.
+    /// - If `emit_passthrough` is true (initial grab race), emits passthrough
+    ///   presses + EV_SYN for unmapped held keys.
+    void reconcile_held(std::span<const uint16_t> held_codes,
+                        OutputBatch& out,
+                        bool emit_passthrough);
 
     /// Releases all currently held remapped virtual outputs (e.g. on reload,
     /// pause, or disconnect). Each distinct output code is released exactly

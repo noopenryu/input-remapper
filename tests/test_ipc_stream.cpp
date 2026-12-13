@@ -617,3 +617,93 @@ TEST_CASE("IpcServer::user_in_group accepts a real supplementary-group member (r
     // Unknown uid must fail closed.
     REQUIRE_FALSE(input_remapper::IpcServer::user_in_group(static_cast<uid_t>(-1), primary, primary));
 }
+
+TEST_CASE("IpcServer drains buffered command on half-closed peer (SHUT_WR) (C3)", "[ipc][server]") {
+    TempSocketPath sock;
+    input_remapper::IpcServer server;
+    REQUIRE(server.start(sock.path()).has_value());
+
+    std::vector<int> client_fds;
+    auto fd_cb = [&](int fd, bool add) {
+        if (add) client_fds.push_back(fd);
+        else std::erase(client_fds, fd);
+        return true;
+    };
+    auto cmd_cb = [&](const input_remapper::ipc::Command& cmd, int) -> std::string {
+        if (cmd.kind == input_remapper::ipc::CommandKind::Status) {
+            return "OK paused=0\tuptime=1\tdevices=0\tevents=0\tconfig=/etc/test.yaml\n";
+        }
+        return "ERR unknown\n";
+    };
+
+    int cfd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    REQUIRE(cfd >= 0);
+    sockaddr_un addr{};
+    addr.sun_family = AF_UNIX;
+    std::memcpy(addr.sun_path, sock.path().c_str(), sock.path().size() + 1);
+    REQUIRE(::connect(cfd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
+
+    // Send command and immediately half-close write side before server reads.
+    REQUIRE(MockUnixServer::send_str(cfd, "STATUS\n"));
+    REQUIRE(::shutdown(cfd, SHUT_WR) == 0);
+
+    server.accept_pending(fd_cb);
+    REQUIRE(client_fds.size() == 1);
+    server.handle_client_read(client_fds[0], cmd_cb, fd_cb);
+    // Client should have been removed after draining the buffered command & EOF.
+    REQUIRE(client_fds.empty());
+
+    std::string reply = MockUnixServer::recv_line(cfd);
+    ::close(cfd);
+    server.stop();
+    REQUIRE(reply.starts_with("OK paused=0"));
+}
+
+TEST_CASE("DeviceManager retry cap, udev remove cleanup, and next_retry_timeout_ms (C4)",
+          "[devices][retry]") {
+    input_remapper::DeviceManager mgr;
+    auto fd_cb = [](int, bool) { return true; };
+
+    REQUIRE(mgr.next_retry_timeout_ms() == -1);
+
+    mgr.schedule_retry("/dev/input/event98", std::chrono::milliseconds(500));
+    REQUIRE(mgr.pending_retry_count() == 1);
+    const int timeout = mgr.next_retry_timeout_ms();
+    REQUIRE(timeout >= 0);
+    REQUIRE(timeout <= 500);
+
+    // Clean udev remove clears pending retries for that node.
+    mgr.handle_udev_event("remove", "/dev/input/event98", input_remapper::AppConfig{}, fd_cb);
+    REQUIRE(mgr.pending_retry_count() == 0);
+    REQUIRE(mgr.next_retry_timeout_ms() == -1);
+
+    // Retry cap gives up after kMaxRetryAttempts.
+    for (int i = 0; i < input_remapper::DeviceManager::kMaxRetryAttempts; ++i) {
+        mgr.schedule_retry("/dev/input/event97", std::chrono::milliseconds(0));
+    }
+    REQUIRE(mgr.pending_retry_count() == 1);
+    REQUIRE(mgr.retry_due_devices(fd_cb) == 1);
+    REQUIRE(mgr.pending_retry_count() == 0);
+}
+
+TEST_CASE("StreamSession accepts CRLF handshake response (M7)", "[ipc][stream]") {
+    TempSocketPath sock;
+    MockUnixServer server(sock.path());
+    std::jthread server_thread([&](std::stop_token) {
+        int cfd = server.accept_one();
+        if (cfd < 0) return;
+        (void)MockUnixServer::recv_line(cfd);
+        (void)MockUnixServer::send_str(cfd, "OK capturing\r\n");
+        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        ::close(cfd);
+    });
+
+    input_remapper::IpcClient::StreamSession session;
+    auto res = session.start_capture(
+        sock.path(),
+        [](const input_remapper::ipc::CaptureEvent&) {},
+        [](const std::string&) {});
+    REQUIRE(res.has_value());
+    session.stop();
+    server_thread.join();
+}

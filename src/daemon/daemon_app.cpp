@@ -90,7 +90,8 @@ void DaemonApp::load_initial_config() {
              ipc::sanitize_field(opts_.config_path), config_.devices.size());
 }
 
-std::expected<void, std::string> DaemonApp::reload_config(const std::string& path_override) {
+std::expected<void, std::string> DaemonApp::reload_config(const std::string& path_override,
+                                                          bool rate_limit) {
     std::string target = opts_.config_path;
 
     if (!path_override.empty()) {
@@ -110,16 +111,16 @@ std::expected<void, std::string> DaemonApp::reload_config(const std::string& pat
     }
 
     const auto now = std::chrono::steady_clock::now();
-    if (have_last_reload_ && now - last_reload_ < kMinReloadInterval) {
+    if (rate_limit && have_last_reload_ && now - last_reload_ < kMinReloadInterval) {
         return std::unexpected("Reload rate limited; try again shortly");
     }
-    last_reload_ = now;
-    have_last_reload_ = true;
 
     auto loaded = load_config(target);
     if (!loaded) {
         return std::unexpected(loaded.error());
     }
+    last_reload_ = now;
+    have_last_reload_ = true;
     config_ = std::move(*loaded);
     device_manager_.apply_config(config_);
     log_info("Reloaded config '{}' ({} device profile(s))",
@@ -256,7 +257,7 @@ void DaemonApp::handle_signal() {
             running_ = false;
         } else if (info.ssi_signo == SIGHUP) {
             log_info("Received SIGHUP, reloading configuration...");
-            if (auto res = reload_config(); !res) {
+            if (auto res = reload_config({}, /*rate_limit=*/false); !res) {
                 log_error("Reload failed: {}", ipc::sanitize_field(res.error()));
             }
         }
@@ -301,9 +302,9 @@ int DaemonApp::run() {
     int exit_code = 0;
     std::array<epoll_event, 64> events{};
     while (running_) {
-        // Bounded wait so timed device retries (M22) run even when no fd is
-        // readable; 100 ms wakeups are negligible for this daemon.
-        int nfds = ::epoll_wait(epoll_fd_, events.data(), static_cast<int>(events.size()), 100);
+        // Sleep until the next due retry (or indefinitely when none are pending, C4).
+        const int timeout_ms = device_manager_.next_retry_timeout_ms();
+        int nfds = ::epoll_wait(epoll_fd_, events.data(), static_cast<int>(events.size()), timeout_ms);
         if (nfds < 0) {
             if (errno == EINTR) {
                 continue;

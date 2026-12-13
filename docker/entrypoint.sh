@@ -137,19 +137,65 @@ do_deb() {
     local out="${BUILD_ROOT}/deb-out"
     mkdir -p "${out}"
     "${SRC}/scripts/build-deb.sh" --output-dir "${out}" --clean "$@"
+
+    local deb_files=("${out}"/input-remapper_*.deb)
+    local deb_file="${deb_files[0]}"
+    if [[ ${#deb_files[@]} -ne 1 || ! -f "${deb_file}" ]]; then
+        echo "DEB CHECK FAILURE: expected 1 .deb in ${out}, found ${#deb_files[@]}" >&2
+        exit 1
+    fi
+
+    local ctrl_dir
+    ctrl_dir="$(mktemp -d /tmp/input-remapper-deb-ctrl.XXXXXX)"
+    _DEB_CTRL_DIR="${ctrl_dir}"
+    trap 'rm -rf -- "${_DEB_CTRL_DIR:-}"' EXIT
+    dpkg-deb --control "${deb_file}" "${ctrl_dir}"
+
+    local script
+    for script in postinst prerm postrm; do
+        if [[ ! -f "${ctrl_dir}/${script}" ]]; then
+            echo "DEB CHECK FAILURE: missing maintainer script ${script}" >&2
+            exit 1
+        fi
+        sh -n "${ctrl_dir}/${script}"
+    done
+    if ! grep -qE 'udevadm trigger --settle.*uinput' "${ctrl_dir}/postinst"; then
+        echo "DEB CHECK FAILURE: postinst does not run 'udevadm trigger --settle' for uinput" >&2
+        exit 1
+    fi
+
+    local deb_contents
+    deb_contents="$(dpkg-deb --contents "${deb_file}")"
+    local req_file
+    for req_file in \
+        ./usr/lib/udev/rules.d/99-input-remapper.rules \
+        ./usr/lib/modules-load.d/input-remapper.conf \
+        ./usr/lib/systemd/system/input-remapperd.service; do
+        if ! grep -qF "${req_file}" <<<"${deb_contents}"; then
+            echo "DEB CHECK FAILURE: missing packaged file ${req_file}" >&2
+            exit 1
+        fi
+    done
+    rm -rf -- "${ctrl_dir}"
+    _DEB_CTRL_DIR=""
+    echo "==> .deb maintainer scripts and payload checks OK"
+
     if [[ -d /out && -w /out ]]; then
         echo "==> Exporting .deb to mounted /out"
         # build-deb.sh cleans the output dir, so exactly one .deb exists.
-        cp -v "${out}"/input-remapper_*.deb /out/
+        cp -v "${deb_file}" /out/
     else
         echo "==> .deb kept in-container at ${out} (mount /out to export)"
     fi
-    # The packaged unit must point at a binary the package ships (B6).
+    # The packaged unit must point at a binary the package ships (B6/L4).
     local unit_file
-    unit_file="$(dpkg-deb --fsys-tarfile "${out}"/input-remapper_*.deb | tar -xOf - ./usr/lib/systemd/system/input-remapperd.service 2>/dev/null)" || true
-    if [[ -n "${unit_file}" ]]; then
-        echo "==> Packaged unit ExecStart: $(echo "${unit_file}" | grep '^ExecStart=')"
+    unit_file="$(dpkg-deb --fsys-tarfile "${deb_file}" | tar -xOf - ./usr/lib/systemd/system/input-remapperd.service)"
+    if ! grep -qE '^ExecStart=/usr/bin/input-remapperd([[:space:]]|$)' <<<"${unit_file}"; then
+        echo "DEB CHECK FAILURE: packaged unit ExecStart does not point to /usr/bin/input-remapperd" >&2
+        echo "${unit_file}" >&2
+        exit 1
     fi
+    echo "==> Packaged unit ExecStart: $(grep '^ExecStart=' <<<"${unit_file}")"
 }
 
 assert_isolation

@@ -7,6 +7,7 @@
 #include <cctype>
 #include <filesystem>
 #include <format>
+#include <limits>
 #include <linux/input.h>
 #include <set>
 
@@ -45,6 +46,29 @@ std::string describe_batch_virtual(const OutputBatch& batch) {
     return out;
 }
 
+std::string format_profile_label(const DeviceProfile& profile) {
+    if (!profile.name.empty()) {
+        return profile.name;
+    }
+    auto fmt_opt = [](std::optional<uint16_t> v) -> std::string {
+        return v ? std::format("0x{:04x}", *v) : std::string("any");
+    };
+    return std::format("{}:{}", fmt_opt(profile.vendor_id), fmt_opt(profile.product_id));
+}
+
+std::vector<std::string> collect_event_paths() {
+    std::error_code ec;
+    std::vector<std::string> paths;
+    for (const auto& entry : std::filesystem::directory_iterator("/dev/input", ec)) {
+        auto filename = entry.path().filename().string();
+        if (filename.starts_with("event")) {
+            paths.push_back(entry.path().string());
+        }
+    }
+    std::ranges::sort(paths);
+    return paths;
+}
+
 }  // namespace
 
 std::expected<void, std::string> DeviceManager::init() {
@@ -64,9 +88,9 @@ std::expected<void, std::string> DeviceManager::init() {
     // when an epoll callback is already installed (M21).
     if (fd_change_cb_ && virtual_keyboard_event_fd_ < 0) {
         if (virtual_keyboard_.enable_event_reading()) {
-            virtual_keyboard_event_fd_ = virtual_keyboard_.event_fd();
-            if (virtual_keyboard_event_fd_ >= 0) {
-                fd_change_cb_(virtual_keyboard_event_fd_, true);
+            const int fd = virtual_keyboard_.event_fd();
+            if (fd >= 0 && fd_change_cb_(fd, true)) {
+                virtual_keyboard_event_fd_ = fd;
             }
         }
     }
@@ -79,9 +103,9 @@ void DeviceManager::set_fd_change_callback(FdChangeCallback cb) {
     // virtual keyboard fd if init() ran before any callback existed.
     if (fd_change_cb_ && virtual_keyboard_.valid() && virtual_keyboard_event_fd_ < 0) {
         if (virtual_keyboard_.enable_event_reading()) {
-            virtual_keyboard_event_fd_ = virtual_keyboard_.event_fd();
-            if (virtual_keyboard_event_fd_ >= 0) {
-                fd_change_cb_(virtual_keyboard_event_fd_, true);
+            const int fd = virtual_keyboard_.event_fd();
+            if (fd >= 0 && fd_change_cb_(fd, true)) {
+                virtual_keyboard_event_fd_ = fd;
             }
         }
     }
@@ -96,6 +120,11 @@ int DeviceManager::retry_delay_ms(int attempts) noexcept {
 void DeviceManager::schedule_retry(const std::string& path) {
     auto it = pending_retries_.find(path);
     int attempts = (it == pending_retries_.end()) ? 0 : it->second.attempts;
+    if (attempts >= kMaxRetryAttempts) {
+        pending_retries_.erase(path);
+        log_debug("Giving up timed retries for '{}' after {} attempts", path, attempts);
+        return;
+    }
     pending_retries_[path] = PendingRetry{
         .next_attempt = std::chrono::steady_clock::now() +
                         std::chrono::milliseconds(retry_delay_ms(attempts)),
@@ -107,10 +136,36 @@ void DeviceManager::schedule_retry(const std::string& path,
                                    std::chrono::steady_clock::duration delay) {
     auto it = pending_retries_.find(path);
     int attempts = (it == pending_retries_.end()) ? 0 : it->second.attempts;
+    if (attempts >= kMaxRetryAttempts) {
+        pending_retries_.erase(path);
+        log_debug("Giving up timed retries for '{}' after {} attempts", path, attempts);
+        return;
+    }
     pending_retries_[path] = PendingRetry{
         .next_attempt = std::chrono::steady_clock::now() + delay,
         .attempts = attempts + 1,
     };
+}
+
+int DeviceManager::next_retry_timeout_ms() const noexcept {
+    if (pending_retries_.empty()) {
+        return -1;
+    }
+    auto earliest = std::chrono::steady_clock::time_point::max();
+    for (const auto& [path, retry] : pending_retries_) {
+        (void)path;
+        if (retry.next_attempt < earliest) {
+            earliest = retry.next_attempt;
+        }
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (earliest <= now) {
+        return 0;
+    }
+    const auto rem_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(earliest - now).count();
+    return static_cast<int>(
+        std::min<int64_t>(rem_ms, std::numeric_limits<int>::max()));
 }
 
 size_t DeviceManager::retry_due_devices(const FdChangeCallback& on_fd_change) {
@@ -126,16 +181,13 @@ size_t DeviceManager::retry_due_devices(const FdChangeCallback& on_fd_change) {
         ++attempted;
         log_debug("Retrying device '{}' (timed reopen, M22)", path);
         if (auto it = devices_.find(path); it != devices_.end()) {
-            // Known device whose grab/configure failed: retry in place.
-            configure_device(it->second, current_config_);
-            if (it->second.evdev.is_grabbed()) {
+            // Known device whose grab/passthrough failed: retry in place.
+            if (configure_device(it->second, current_config_) != ConfigureResult::Failed) {
                 pending_retries_.erase(path);
-            } else {
-                schedule_retry(path);
             }
         } else {
             // try_add_device re-schedules on open failure and clears the
-            // pending entry on success.
+            // pending entry when configuration succeeds or is not needed.
             try_add_device(path, current_config_, on_fd_change);
         }
     }
@@ -231,7 +283,8 @@ const DeviceProfile* DeviceManager::match_profile(const EvdevDevice& dev, const 
     return nullptr;
 }
 
-void DeviceManager::configure_device(ManagedDevice& dev, const AppConfig& cfg) {
+DeviceManager::ConfigureResult DeviceManager::configure_device(ManagedDevice& dev,
+                                                                   const AppConfig& cfg) {
     OutputBatch flush_batch;
     dev.engine->flush_active(flush_batch);
     emit_batch(dev, flush_batch);
@@ -242,11 +295,12 @@ void DeviceManager::configure_device(ManagedDevice& dev, const AppConfig& cfg) {
         unregister_passthrough_fd(dev);
         dev.passthrough.reset();
         dev.engine->load_rules({});
-        dev.matched_profile = (profile != nullptr) ? profile->name : std::string{};
-        return;
+        dev.matched_profile = (profile != nullptr) ? format_profile_label(*profile) : std::string{};
+        return ConfigureResult::NotNeeded;
     }
 
-    dev.matched_profile = profile->name;
+    const bool was_grabbed = dev.evdev.is_grabbed();
+    dev.matched_profile = format_profile_label(*profile);
     dev.engine->load_rules(profile->mappings);
     dev.engine->set_paused(paused_);
 
@@ -254,7 +308,8 @@ void DeviceManager::configure_device(ManagedDevice& dev, const AppConfig& cfg) {
         auto pt = UinputDevice::create_passthrough(dev.evdev);
         if (!pt) {
             log_error("Cannot create passthrough for '{}': {}", dev.evdev.name(), pt.error());
-            return;
+            schedule_retry(dev.evdev.path());
+            return ConfigureResult::Failed;
         }
         dev.passthrough = std::move(*pt);
         register_passthrough_fd(dev);  // LED/SW/SND mirroring (M21)
@@ -266,25 +321,20 @@ void DeviceManager::configure_device(ManagedDevice& dev, const AppConfig& cfg) {
             unregister_passthrough_fd(dev);
             dev.passthrough.reset();
             schedule_retry(dev.evdev.path());  // timed retry, not just next reload (M22)
-            return;
+            return ConfigureResult::Failed;
         }
     }
 
-    // M16/L12: a key held across this (re)configuration had its virtual
-    // output flushed above. Re-press still-held keys under the new rules so
-    // the held key does not silently die until re-pressed. The held set is
-    // the union of engine-tracked presses and kernel-reported state (the
-    // latter covers presses swallowed by the grab drain in the race window).
-    if (!paused_) {
-        std::set<uint16_t> held;
-        for (uint16_t code : dev.engine->pressed_codes()) held.insert(code);
-        for (uint16_t code : dev.evdev.pressed_key_codes()) held.insert(code);
-        for (uint16_t code : held) {
-            OutputBatch batch;
-            dev.engine->process(InputEvent{EV_KEY, code, 1}, batch);
-            emit_batch(dev, batch);
-        }
-    }
+    // M16/L12/C6: reconcile physically held keys safely (single Hold activation,
+    // no Tap re-fire, no chord double-trigger, EV_SYN for passthrough presses).
+    std::set<uint16_t> held_set;
+    for (uint16_t code : dev.engine->pressed_codes()) held_set.insert(code);
+    for (uint16_t code : dev.evdev.pressed_key_codes()) held_set.insert(code);
+    std::vector<uint16_t> held(held_set.begin(), held_set.end());
+    OutputBatch batch;
+    dev.engine->reconcile_held(held, batch, /*emit_passthrough=*/!was_grabbed);
+    emit_batch(dev, batch);
+    return ConfigureResult::Grabbed;
 }
 
 void DeviceManager::try_add_device(const std::string& path,
@@ -307,6 +357,7 @@ void DeviceManager::try_add_device(const std::string& path,
 
     if (opened->is_virtual_self()) {
         log_debug("Ignoring own virtual device '{}' ({})", opened->name(), path);
+        pending_retries_.erase(path);
         return;
     }
 
@@ -316,6 +367,7 @@ void DeviceManager::try_add_device(const std::string& path,
     if (!opened->has_keyboard_keys() && !opened->has_mouse_buttons() &&
         match_profile(*opened, cfg) == nullptr) {
         log_debug("Ignoring non-key/mouse device '{}' ({})", opened->name(), path);
+        pending_retries_.erase(path);
         return;
     }
 
@@ -324,15 +376,14 @@ void DeviceManager::try_add_device(const std::string& path,
     managed.evdev = std::move(*opened);
     managed.engine = std::make_unique<RemapEngine>();
 
-    configure_device(managed, cfg);
+    const ConfigureResult cfg_res = configure_device(managed, cfg);
 
     log_info("Registered device '{}' ({}) [{:04x}:{:04x}] grabbed={}",
              managed.evdev.name(), path, managed.evdev.vendor_id(), managed.evdev.product_id(),
              managed.evdev.is_grabbed());
 
-    // Opened+registered. Clear a pending retry only once grabbed; a
-    // grab-failure scheduled by configure_device must survive (M22).
-    if (managed.evdev.is_grabbed()) {
+    // Clear pending retry unless configure_device() failed (it scheduled retry).
+    if (cfg_res != ConfigureResult::Failed) {
         pending_retries_.erase(path);
     }
     fd_to_path_[fd] = path;
@@ -341,13 +392,18 @@ void DeviceManager::try_add_device(const std::string& path,
         // M15: a grabbed device that epoll cannot watch would silently
         // swallow all input. Tear it down instead; hotplug/reload retries.
         log_error("epoll registration failed for device at {}; removing it", path);
-        remove_device(path, {});
+        remove_device(path, {}, true);
     }
 }
 
-void DeviceManager::remove_device(const std::string& path, const FdChangeCallback& on_fd_change) {
+void DeviceManager::remove_device(const std::string& path,
+                                  const FdChangeCallback& on_fd_change,
+                                  bool schedule_reopen) {
     auto it = devices_.find(path);
     if (it == devices_.end()) {
+        if (!schedule_reopen) {
+            pending_retries_.erase(path);
+        }
         return;
     }
     const int fd = it->second.evdev.fd();
@@ -364,23 +420,18 @@ void DeviceManager::remove_device(const std::string& path, const FdChangeCallbac
     }
     fd_to_path_.erase(fd);
     devices_.erase(it);
-    // Timed reopen (M22): the same path may reappear (replug/re-enumeration)
-    // without relying solely on a udev "add" reaching us.
-    schedule_retry(path);
+    if (schedule_reopen) {
+        // Timed reopen (M22): on unexpected disconnect/read error, retry in case
+        // the same node reappears before/without a udev "add" event.
+        schedule_retry(path);
+    } else {
+        pending_retries_.erase(path);
+    }
 }
 
 void DeviceManager::scan_initial(const AppConfig& cfg, const FdChangeCallback& on_fd_change) {
     current_config_ = cfg;
-    std::error_code ec;
-    std::vector<std::string> paths;
-    for (const auto& entry : std::filesystem::directory_iterator("/dev/input", ec)) {
-        auto filename = entry.path().filename().string();
-        if (filename.starts_with("event")) {
-            paths.push_back(entry.path().string());
-        }
-    }
-    std::ranges::sort(paths);
-    for (const auto& path : paths) {
+    for (const auto& path : collect_event_paths()) {
         try_add_device(path, cfg, on_fd_change);
     }
 }
@@ -400,19 +451,30 @@ void DeviceManager::handle_udev_event(const std::string& action,
         // currently registered but ungrabbed. A plain re-add is a no-op in
         // try_add_device when the path is already known, so configure here.
         if (auto it = devices_.find(devnode); it != devices_.end()) {
-            configure_device(it->second, cfg);
+            if (configure_device(it->second, cfg) != ConfigureResult::Failed) {
+                pending_retries_.erase(devnode);
+            }
         } else {
             try_add_device(devnode, cfg, on_fd_change);
         }
     } else if (action == "remove") {
-        remove_device(devnode, on_fd_change);
+        remove_device(devnode, on_fd_change, false);
     }
 }
 
 void DeviceManager::apply_config(const AppConfig& cfg) {
     current_config_ = cfg;
     for (auto& [path, dev] : devices_) {
-        configure_device(dev, cfg);
+        if (configure_device(dev, cfg) != ConfigureResult::Failed) {
+            pending_retries_.erase(path);
+        }
+    }
+    if (fd_change_cb_) {
+        for (const auto& path : collect_event_paths()) {
+            if (!devices_.contains(path)) {
+                try_add_device(path, cfg, fd_change_cb_);
+            }
+        }
     }
 }
 
@@ -532,8 +594,6 @@ bool DeviceManager::process_fd(int fd,
     OutputBatch batch;
 
     bool alive = dev.evdev.read_events([&](const InputEvent& ev) {
-        ++events_processed_;
-
         if (on_capture && ev.type == EV_KEY && (ev.value == 0 || ev.value == 1)) {
             on_capture(ipc::CaptureEvent{dev_name, key_name_from_code(ev.code), ev.value});
         }
@@ -541,6 +601,7 @@ bool DeviceManager::process_fd(int fd,
         if (!dev.evdev.is_grabbed()) {
             return;
         }
+        ++events_processed_;
 
         batch.clear();
         dev.engine->process(ev, batch);

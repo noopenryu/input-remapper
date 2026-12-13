@@ -7,12 +7,14 @@
 
 #include <algorithm>
 #include <atomic>
+#include <csignal>
 #include <cstdint>
 #include <cstdlib>
 #include <deque>
 #include <filesystem>
 #include <format>
 #include <functional>
+#include <termios.h>
 #include <unistd.h>
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/event.hpp>
@@ -25,6 +27,59 @@
 
 namespace input_remapper {
 namespace {
+
+// Saved cooked-mode termios for restoring the terminal when an external fatal
+// signal (kill -TERM/-HUP/-QUIT/-INT) arrives while the TUI has the terminal
+// in raw/alternate-screen mode (L5/L9). Writes use only async-signal-safe calls.
+termios g_saved_termios{};
+std::atomic<bool> g_rescue_active{false};
+
+void restore_terminal_and_exit(int signo) {
+    if (g_rescue_active.load(std::memory_order_acquire)) {
+        ::tcsetattr(STDIN_FILENO, TCSANOW, &g_saved_termios);
+        static constexpr char kReset[] = "\x1b[?1049l\x1b[?25h";
+        ssize_t ignored = ::write(STDOUT_FILENO, kReset, sizeof(kReset) - 1);
+        (void)ignored;
+    }
+    _exit(128 + signo);
+}
+
+class TerminalRescueGuard {
+public:
+    TerminalRescueGuard() {
+        if (::isatty(STDIN_FILENO) && ::tcgetattr(STDIN_FILENO, &g_saved_termios) == 0) {
+            active_ = true;
+            g_rescue_active.store(true, std::memory_order_release);
+            struct sigaction sa {};
+            sa.sa_handler = restore_terminal_and_exit;
+            sigemptyset(&sa.sa_mask);
+            ::sigaction(SIGTERM, &sa, &old_term_);
+            ::sigaction(SIGHUP, &sa, &old_hup_);
+            ::sigaction(SIGQUIT, &sa, &old_quit_);
+            ::sigaction(SIGINT, &sa, &old_int_);
+        }
+    }
+
+    ~TerminalRescueGuard() {
+        if (active_) {
+            g_rescue_active.store(false, std::memory_order_release);
+            ::sigaction(SIGTERM, &old_term_, nullptr);
+            ::sigaction(SIGHUP, &old_hup_, nullptr);
+            ::sigaction(SIGQUIT, &old_quit_, nullptr);
+            ::sigaction(SIGINT, &old_int_, nullptr);
+        }
+    }
+
+    TerminalRescueGuard(const TerminalRescueGuard&) = delete;
+    TerminalRescueGuard& operator=(const TerminalRescueGuard&) = delete;
+
+private:
+    bool active_{false};
+    struct sigaction old_term_{};
+    struct sigaction old_hup_{};
+    struct sigaction old_quit_{};
+    struct sigaction old_int_{};
+};
 
 enum class ActivePane {
     Devices,
@@ -153,6 +208,7 @@ struct TuiUiState {
     // Monitor Modal state (main-thread-only via screen.Post)
     uint64_t monitor_gen{0};
     bool monitor_frozen{false};
+    std::string monitor_freeze_label{"Pause Display"};
     std::deque<std::string> monitor_lines;
 };
 
@@ -169,13 +225,14 @@ bool refresh_disk_stamp(TuiUiState& st) {
 }
 
 bool disk_changed_externally(const TuiUiState& st) {
-    if (!st.config_stamp_valid) {
-        return false;
-    }
     std::error_code ec;
+    if (!st.config_stamp_valid) {
+        // If the config didn't exist when loaded, external creation counts as a change (M3).
+        return std::filesystem::exists(st.config_path, ec);
+    }
     auto t = std::filesystem::last_write_time(st.config_path, ec);
     if (ec) {
-        return true;  // file appeared/disappeared since load
+        return true;  // file disappeared since load
     }
     return t != st.config_disk_stamp;
 }
@@ -454,6 +511,7 @@ int run_tui(const TuiOptions& opts) {
     rebuild_mapping_labels(st);
 
     using namespace ftxui;
+    TerminalRescueGuard terminal_rescue;
     auto screen = ScreenInteractive::Fullscreen();
     // Declared AFTER `screen` and `st` (and `ui_closing` BEFORE `stream`) so C++
     // reverse destruction always joins any worker thread before `ui_closing`, `screen`, or `st` is destroyed.
@@ -853,20 +911,28 @@ int run_tui(const TuiOptions& opts) {
         // Recheck connectivity now (M28): a cached "offline" from startup
         // must not skip the reload if the daemon started in the meantime.
         refresh_daemon_state(st, client);
-        const bool same_path_as_daemon =
-            std::filesystem::absolute(st.config_path).lexically_normal() ==
-            std::filesystem::absolute(st.daemon_status.config_path).lexically_normal();
-        if (st.daemon_connected && !same_path_as_daemon) {
-            st.daemon_reload_pending = true;
-            st.save_modal_error = std::format(
-                "File saved, but the daemon uses a different config path ('{}'); "
-                "reload skipped.",
-                st.daemon_status.config_path);
-            set_status(st, StatusTone::Warning, st.save_modal_error);
-            sync_labels();
-            return false;
-        }
         if (st.daemon_connected) {
+            auto canonical_or_abs = [](const std::string& p) -> std::filesystem::path {
+                std::error_code cec;
+                auto c = std::filesystem::weakly_canonical(p, cec);
+                if (!cec) return c;
+                cec.clear();
+                auto a = std::filesystem::absolute(p, cec);
+                return cec ? std::filesystem::path(p).lexically_normal() : a.lexically_normal();
+            };
+            const bool same_path_as_daemon =
+                canonical_or_abs(st.config_path) ==
+                canonical_or_abs(st.daemon_status.config_path);
+            if (!same_path_as_daemon) {
+                st.daemon_reload_pending = true;
+                st.save_modal_error = std::format(
+                    "File saved, but the daemon uses a different config path ('{}'); "
+                    "reload skipped.",
+                    st.daemon_status.config_path);
+                set_status(st, StatusTone::Warning, st.save_modal_error);
+                sync_labels();
+                return false;
+            }
             if (auto rel = client.reload(""); !rel) {
                 // File is saved (model is clean vs disk) but the daemon is
                 // still running the old config; track that divergence apart
@@ -1150,8 +1216,11 @@ int run_tui(const TuiOptions& opts) {
 
     // --- Monitor Modal controls ---
     auto btn_mon_freeze = Button(
-        "Pause Display",
-        [&] { st.monitor_frozen = !st.monitor_frozen; },
+        &st.monitor_freeze_label,
+        [&] {
+            st.monitor_frozen = !st.monitor_frozen;
+            st.monitor_freeze_label = st.monitor_frozen ? "Resume Display" : "Pause Display";
+        },
         make_button_option(BtnTone::Secondary));
     auto btn_mon_clear = Button(
         "Clear",
@@ -1282,6 +1351,7 @@ int run_tui(const TuiOptions& opts) {
         stop_capture();
         const uint64_t gen = ++st.monitor_gen;
         st.monitor_frozen = false;
+        st.monitor_freeze_label = "Pause Display";
         st.monitor_lines.clear();
 
         auto res = stream.start_monitor(
@@ -1805,20 +1875,26 @@ int run_tui(const TuiOptions& opts) {
 
         if (st.modal == ModalKind::UnsavedQuit) {
             auto diff = st.model.compute_diff();
+            const bool reload_only = st.daemon_reload_pending && !st.model.is_dirty();
+            Element lead_line =
+                reload_only
+                    ? (text(" Config is saved on disk, but the daemon reload previously failed.") |
+                       color(Color::Yellow) | bold)
+                    : (text(std::format(" You have {} unsaved change{} (+{} ~{} -{}).",
+                                        diff.total(), diff.total() == 1 ? "" : "s",
+                                        diff.added, diff.modified, diff.removed)) |
+                       bold);
+            Element hint_line =
+                reload_only
+                    ? text(" Choose Save & Quit to retry daemon reload, or Discard & Quit to exit.")
+                    : text(" Choose whether to save before exiting, or cancel to keep editing.");
             auto modal_box =
                 vbox({
-                    text(" Unsaved Changes ") | bold | color(Color::Yellow) | center,
+                    text(reload_only ? " Daemon Reload Pending " : " Unsaved Changes ") | bold |
+                        color(Color::Yellow) | center,
                     separator(),
-                    text(std::format(" You have {} unsaved change{} (+{} ~{} -{}).",
-                                     diff.total(), diff.total() == 1 ? "" : "s",
-                                     diff.added, diff.modified, diff.removed)) |
-                        bold,
-                    text(" Choose whether to save before exiting, or cancel to keep editing."),
-                    (st.daemon_reload_pending && !st.model.is_dirty())
-                        ? (text(" ⚠ Disk file is saved, but the daemon reload previously "
-                                "failed and it is still running stale config.") |
-                           color(Color::Yellow) | bold)
-                        : text(""),
+                    lead_line,
+                    hint_line,
                     st.save_modal_error.empty()
                         ? text("")
                         : (text(" ✗ " + st.save_modal_error) | color(Color::Red) | bold),
@@ -2162,6 +2238,7 @@ int run_tui(const TuiOptions& opts) {
         if (ev == Event::Character('r')) {
             refresh_daemon_state(st, client);
             std::string note = "Refreshed daemon & hardware status";
+            StatusTone tone = StatusTone::Info;
             if (!st.model.is_dirty()) {
                 // Clean model: pick up external edits (M28) instead of
                 // silently keeping the stale in-memory copy until save.
@@ -2171,13 +2248,21 @@ int run_tui(const TuiOptions& opts) {
                         note = "Refreshed, and reloaded config from disk";
                     }
                     refresh_disk_stamp(st);
+                } else {
+                    std::error_code rec;
+                    if (std::filesystem::exists(st.config_path, rec)) {
+                        tone = StatusTone::Warning;
+                        note = std::format("Refreshed daemon, but config on disk is invalid: {}",
+                                           loaded.error());
+                    }
                 }
             } else if (disk_changed_externally(st)) {
+                tone = StatusTone::Warning;
                 note = "Refreshed daemon status (config changed on disk; "
                        "resolve unsaved changes before saving over it)";
             }
             sync_labels();
-            set_status(st, StatusTone::Info, note);
+            set_status(st, tone, note);
             return true;
         }
         if (ev == Event::Character('?') || ev == Event::F1) {

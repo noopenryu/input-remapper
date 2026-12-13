@@ -291,3 +291,70 @@ TEST_CASE("load_rules with flush_out releases held outputs; invalid rules skippe
     REQUIRE(run_event(eng, EV_KEY, KEY_A, 0).size() == 1);  // passthrough release, no stuck X
     REQUIRE(run_event(eng, EV_KEY, KEY_A, 0)[0].target == input_remapper::OutputTarget::Passthrough);
 }
+
+TEST_CASE("duplicate press on Hold rule does not leak output refcount (C5)", "[remap_engine]") {
+    input_remapper::RemapEngine eng;
+    eng.load_rules({
+        {{KEY_CAPSLOCK}, {KEY_ESC}, input_remapper::TriggerMode::Hold, ""},
+    });
+
+    auto p1 = run_event(eng, EV_KEY, KEY_CAPSLOCK, 1);
+    REQUIRE(p1.size() == 2);
+    REQUIRE(p1[0].ev.code == KEY_ESC);
+    REQUIRE(p1[0].ev.value == 1);
+
+    // Second press without intervening release must be idempotent.
+    auto p2 = run_event(eng, EV_KEY, KEY_CAPSLOCK, 1);
+    REQUIRE(p2.empty());
+
+    // Single release must cleanly release KEY_ESC.
+    auto rel = run_event(eng, EV_KEY, KEY_CAPSLOCK, 0);
+    REQUIRE(rel.size() == 2);
+    REQUIRE(rel[0].ev.code == KEY_ESC);
+    REQUIRE(rel[0].ev.value == 0);
+}
+
+TEST_CASE("reconcile_held handles Hold, Tap, chords, and passthrough with EV_SYN (C6)",
+          "[remap_engine]") {
+    input_remapper::RemapEngine eng;
+    eng.load_rules({
+        {{KEY_CAPSLOCK}, {KEY_ESC}, input_remapper::TriggerMode::Hold, ""},
+        {{BTN_SIDE}, {KEY_F13}, input_remapper::TriggerMode::Tap, ""},
+        {{KEY_LEFTALT, KEY_H}, {KEY_LEFT}, input_remapper::TriggerMode::Hold, ""},
+    });
+
+    const std::vector<uint16_t> held{KEY_H, KEY_CAPSLOCK, KEY_LEFTALT, KEY_A, BTN_SIDE};
+    input_remapper::OutputBatch out;
+    eng.reconcile_held(held, out, /*emit_passthrough=*/true);
+
+    // Expect: KEY_LEFT=1+SYN (chord once), KEY_ESC=1+SYN (Hold), passthrough KEY_A=1+SYN;
+    // BTN_SIDE Tap must NOT fire; releasing BTN_SIDE must be swallowed.
+    size_t virtual_left = 0;
+    size_t virtual_esc = 0;
+    size_t virtual_f13 = 0;
+    size_t pt_a = 0;
+    size_t pt_syn = 0;
+    for (const auto& e : out.span()) {
+        if (e.target == input_remapper::OutputTarget::VirtualEmitter && e.ev.type == EV_KEY) {
+            if (e.ev.code == KEY_LEFT && e.ev.value == 1) ++virtual_left;
+            if (e.ev.code == KEY_ESC && e.ev.value == 1) ++virtual_esc;
+            if (e.ev.code == KEY_F13) ++virtual_f13;
+        } else if (e.target == input_remapper::OutputTarget::Passthrough) {
+            if (e.ev.type == EV_KEY && e.ev.code == KEY_A && e.ev.value == 1) ++pt_a;
+            if (e.ev.type == EV_SYN && e.ev.code == SYN_REPORT) ++pt_syn;
+        }
+    }
+    REQUIRE(virtual_left == 1);
+    REQUIRE(virtual_esc == 1);
+    REQUIRE(virtual_f13 == 0);
+    REQUIRE(pt_a == 1);
+    REQUIRE(pt_syn == 1);
+
+    // Releasing BTN_SIDE (held Tap trigger) is swallowed cleanly.
+    REQUIRE(run_event(eng, EV_KEY, BTN_SIDE, 0).empty());
+    // Releasing KEY_H releases chord output KEY_LEFT.
+    auto rel_h = run_event(eng, EV_KEY, KEY_H, 0);
+    REQUIRE(rel_h.size() == 2);
+    REQUIRE(rel_h[0].ev.code == KEY_LEFT);
+    REQUIRE(rel_h[0].ev.value == 0);
+}

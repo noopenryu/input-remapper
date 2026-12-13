@@ -209,9 +209,16 @@ std::expected<void, std::string> EvdevDevice::grab_safe(uint32_t timeout_ms) {
     // grab wait blocks the epoll loop, so clamp here regardless of caller.
     const uint32_t bounded_ms = std::min<uint32_t>(timeout_ms, 10000);
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(bounded_ms);
-    while (any_key_pressed() && std::chrono::steady_clock::now() < deadline) {
+    while (any_key_pressed()) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            break;
+        }
+        const auto rem_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        const int wait_ms = static_cast<int>(std::clamp<int64_t>(rem_ms, 1, 20));
         pollfd pfd{fd_, POLLIN, 0};
-        ::poll(&pfd, 1, 20);
+        ::poll(&pfd, 1, wait_ms);
         if (!read_events([](const InputEvent&) {})) {
             return std::unexpected(std::format("Device '{}' disconnected during grab wait", path_));
         }

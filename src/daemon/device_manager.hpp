@@ -48,6 +48,8 @@ public:
     /// Returns false if the fd could not be registered with / removed from epoll.
     using FdChangeCallback = std::function<bool(int fd, bool add)>;
 
+    static constexpr int kMaxRetryAttempts = 10;
+
     DeviceManager() = default;
 
     /// Initializes the shared virtual keyboard and virtual mouse uinput devices.
@@ -93,6 +95,9 @@ public:
 
     [[nodiscard]] size_t pending_retry_count() const noexcept { return pending_retries_.size(); }
 
+    /// Milliseconds until the next due retry, or -1 if no retries are pending.
+    [[nodiscard]] int next_retry_timeout_ms() const noexcept;
+
     /// Exponential backoff: 1s, 2s, 4s, … capped at 30s.
     [[nodiscard]] static int retry_delay_ms(int attempts) noexcept;
 
@@ -135,11 +140,19 @@ private:
     std::array<uint16_t, KEY_MAX + 1> virtual_keyboard_refcount_{};
     std::array<uint16_t, KEY_MAX + 1> virtual_mouse_refcount_{};
 
+    enum class ConfigureResult : uint8_t {
+        NotNeeded = 0,
+        Grabbed = 1,
+        Failed = 2,
+    };
+
     void try_add_device(const std::string& path,
                         const AppConfig& cfg,
                         const FdChangeCallback& on_fd_change);
-    void remove_device(const std::string& path, const FdChangeCallback& on_fd_change);
-    void configure_device(ManagedDevice& dev, const AppConfig& cfg);
+    void remove_device(const std::string& path,
+                       const FdChangeCallback& on_fd_change,
+                       bool schedule_reopen = true);
+    ConfigureResult configure_device(ManagedDevice& dev, const AppConfig& cfg);
     void emit_batch(ManagedDevice& dev, const OutputBatch& batch);
     /// Applies cross-device refcounting for one virtual EV_KEY event.
     /// Returns true if the event should be forwarded to uinput.

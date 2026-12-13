@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cerrno>
 #include <charconv>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <format>
@@ -268,11 +269,12 @@ std::expected<void, std::string> validate_config(const AppConfig& cfg) {
     std::set<std::array<std::string, 3>> seen_profiles;
     for (size_t di = 0; di < cfg.devices.size(); ++di) {
         const auto& dev = cfg.devices[di];
-        if (dev.name.empty() && !dev.vendor_id.has_value() && !dev.product_id.has_value()) {
+        const std::string trimmed_name = trim_copy(dev.name);
+        if (trimmed_name.empty() && !dev.vendor_id.has_value() && !dev.product_id.has_value()) {
             return std::unexpected(
                 std::format("Device profile #{} must specify at least 'name' or vendor/product IDs", di));
         }
-        if (dev.name.empty() && !(dev.vendor_id.has_value() && dev.product_id.has_value())) {
+        if (trimmed_name.empty() && !(dev.vendor_id.has_value() && dev.product_id.has_value())) {
             return std::unexpected(std::format(
                 "Device profile #{} without a name must specify both vendor_id and product_id", di));
         }
@@ -620,19 +622,19 @@ std::expected<void, std::string> save_config_atomic(const std::filesystem::path&
     }
     const std::string& content = *content_res;
 
-    // Preserve the existing file's mode; default to 0644 for a new file.
+    // Preserve the existing file's rw permission bits; default to 0644 for a new file.
     mode_t target_mode = 0644;
     struct stat st {};
     if (::stat(path.c_str(), &st) == 0) {
-        target_mode = st.st_mode & 07777;
+        target_mode = st.st_mode & 0666;
     }
 
-    // mkstemp: unpredictable name, O_EXCL creation — a planted symlink at a
+    // mkostemp: unpredictable name, O_EXCL | O_CLOEXEC creation — a planted symlink at a
     // guessed temp path can never redirect the write (H5).
     std::string tmp_template = path.string() + ".tmp.XXXXXX";
     std::vector<char> tmp_buf(tmp_template.begin(), tmp_template.end());
     tmp_buf.push_back('\0');
-    int fd = ::mkstemp(tmp_buf.data());
+    int fd = ::mkostemp(tmp_buf.data(), O_CLOEXEC);
     if (fd < 0) {
         return std::unexpected(
             std::format("Failed to create temp file for '{}': {}", path.string(),

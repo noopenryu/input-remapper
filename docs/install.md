@@ -12,7 +12,7 @@ sudo apt install ./dist/input-remapper_*.deb
 sudo usermod -aG input "$USER"
 ```
 
-The package seeds `/etc/input-remapper/config.yaml` from the example (only on fresh install if absent, `root:input` `2775`/`664`; existing admin permissions are left untouched on upgrade), creates the unprivileged `input-remapper` service user, reloads udev, and enables/starts `input-remapperd`. The daemon runs as that user with `SupplementaryGroups=input` — not as root.
+The package seeds `/etc/input-remapper/config.yaml` from the example (only on fresh install if absent, `root:input` `2775`/`664`; existing admin permissions are left untouched on upgrade), creates the unprivileged `input-remapper` service user, reloads and triggers udev for `/dev/uinput`, and enables/starts `input-remapperd`. The daemon runs as that user with `SupplementaryGroups=input` — not as root.
 
 > Coming from a manual `/usr/local` install? Remove it first (see *Uninstall — manual*), or it shadows the `.deb` in `$PATH` and systemd. `postinst` warns about this.
 
@@ -43,7 +43,7 @@ sudo chown -R root:input /etc/input-remapper
 sudo chmod 2775 /etc/input-remapper && sudo chmod 664 /etc/input-remapper/config.yaml
 
 sudo usermod -aG input "$USER"
-sudo udevadm control --reload-rules && sudo udevadm trigger /dev/uinput
+sudo udevadm control --reload-rules && sudo udevadm trigger --settle --subsystem-match=misc --sysname-match=uinput
 sudo systemctl daemon-reload && sudo systemctl enable --now input-remapperd
 ```
 

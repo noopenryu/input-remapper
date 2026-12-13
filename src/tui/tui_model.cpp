@@ -14,6 +14,40 @@
 namespace input_remapper {
 namespace {
 
+constexpr size_t kMaxDeviceNameLen = 256;
+
+bool is_valid_text(std::string_view sv) {
+    size_t i = 0;
+    while (i < sv.size()) {
+        unsigned char c = static_cast<unsigned char>(sv[i]);
+        if (c < 0x80) {
+            if ((c < 0x20 && c != '\t') || c == 0x7f) return false;
+            ++i;
+            continue;
+        }
+        size_t len = 0;
+        uint32_t cp = 0;
+        if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; }
+        else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; }
+        else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; }
+        else return false;
+        if (i + len > sv.size()) return false;
+        for (size_t k = 1; k < len; ++k) {
+            unsigned char cc = static_cast<unsigned char>(sv[i + k]);
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if ((len == 2 && cp < 0x80) || (len == 3 && cp < 0x800) ||
+            (len == 4 && cp < 0x10000) || cp > 0x10FFFF ||
+            (cp >= 0xD800 && cp <= 0xDFFF)) {
+            return false;
+        }
+        if (cp >= 0x80 && cp <= 0x9F) return false;
+        i += len;
+    }
+    return true;
+}
+
 std::string trim_copy(std::string_view sv) {
     size_t start = 0;
     while (start < sv.size() && std::isspace(static_cast<unsigned char>(sv[start])) != 0) {
@@ -461,13 +495,13 @@ ConfigDiff TuiModel::compute_diff() const {
     // Pass 2: unique name match (handles VID/PID updates). Only pair by name when it
     // occurs exactly once among the still-unmatched profiles on both sides.
     for (size_t ni = 0; ni < new_n; ++ni) {
-        if (new_matched[ni] || config_.devices[ni].name.empty()) {
+        if (new_matched[ni] || norm_name(config_.devices[ni].name).empty()) {
             continue;
         }
-        const auto& name = config_.devices[ni].name;
+        const std::string name_norm = norm_name(config_.devices[ni].name);
         size_t new_count = 0;
         for (size_t nj = 0; nj < new_n; ++nj) {
-            if (!new_matched[nj] && config_.devices[nj].name == name) {
+            if (!new_matched[nj] && norm_name(config_.devices[nj].name) == name_norm) {
                 ++new_count;
             }
         }
@@ -477,7 +511,7 @@ ConfigDiff TuiModel::compute_diff() const {
         size_t old_count = 0;
         size_t found_oi = old_n;
         for (size_t oi = 0; oi < old_n; ++oi) {
-            if (!old_matched[oi] && saved_config_.devices[oi].name == name) {
+            if (!old_matched[oi] && norm_name(saved_config_.devices[oi].name) == name_norm) {
                 ++old_count;
                 found_oi = oi;
             }
@@ -721,8 +755,16 @@ DeviceDraftValidation validate_device_draft(std::string_view name,
         return out;
     }
 
-    if (trimmed_name.empty() && !vid->has_value() && !pid->has_value()) {
-        out.error = "Provide a device name substring or at least one Vendor/Product ID";
+    if (trimmed_name.size() > kMaxDeviceNameLen) {
+        out.error = std::format("Device name exceeds max {} characters", kMaxDeviceNameLen);
+        return out;
+    }
+    if (!is_valid_text(trimmed_name)) {
+        out.error = "Device name contains invalid UTF-8 or control characters";
+        return out;
+    }
+    if (trimmed_name.empty() && !(vid->has_value() && pid->has_value())) {
+        out.error = "Provide a device name substring, or both Vendor ID and Product ID";
         return out;
     }
 

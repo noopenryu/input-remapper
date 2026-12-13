@@ -51,7 +51,8 @@ private:
 
     bool epoll_update(int fd, bool add);
     void load_initial_config();
-    std::expected<void, std::string> reload_config(const std::string& path_override = {});
+    std::expected<void, std::string> reload_config(const std::string& path_override = {},
+                                                   bool rate_limit = true);
     std::string handle_ipc_command(const ipc::Command& cmd, int client_fd);
     void handle_signal();
     void handle_udev();

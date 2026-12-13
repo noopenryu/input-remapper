@@ -222,12 +222,30 @@ void RemapEngine::process(const InputEvent& in, OutputBatch& out) {
             rule_idx = single_trigger_lookup_[in.code];
         }
 
+        const int32_t prev_active = active_rule_by_trigger_[in.code];
+
         if (rule_idx == kRuleNone) {
+            if (prev_active >= 0) {
+                release_active_for(in.code, out);
+            } else if (prev_active == kRuleTapSwallow) {
+                active_rule_by_trigger_[in.code] = kRuleNone;
+            }
             out.push(OutputTarget::Passthrough, in.type, in.code, in.value);
             return;
         }
 
         const auto& rule = rules_[static_cast<size_t>(rule_idx)];
+        if (prev_active == rule_idx && rule.mode == TriggerMode::Hold) {
+            // Duplicate press for an already-active Hold rule: do not
+            // double-increment output_refcount_ (C5).
+            return;
+        }
+        if (prev_active >= 0) {
+            release_active_for(in.code, out);
+        } else if (prev_active == kRuleTapSwallow) {
+            active_rule_by_trigger_[in.code] = kRuleNone;
+        }
+
         if (chord_idx != kRuleNone) {
             // A chord taking over must release any single-rule output still
             // active on the other chord members (M18): both outputs must
@@ -281,6 +299,90 @@ void RemapEngine::process(const InputEvent& in, OutputBatch& out) {
     }
 
     out.push(OutputTarget::Passthrough, in.type, in.code, in.value);
+}
+
+void RemapEngine::reconcile_held(std::span<const uint16_t> held_codes,
+                                 OutputBatch& out,
+                                 bool emit_passthrough) {
+    flush_active(out);
+    physical_pressed_.reset();
+    for (uint16_t code : held_codes) {
+        if (code <= KEY_MAX) {
+            physical_pressed_.set(code);
+        }
+    }
+
+    if (paused_) {
+        if (emit_passthrough) {
+            bool pt = false;
+            for (size_t c = 0; c <= KEY_MAX; ++c) {
+                if (physical_pressed_.test(c)) {
+                    out.push(OutputTarget::Passthrough, EV_KEY, static_cast<uint16_t>(c), 1);
+                    pt = true;
+                }
+            }
+            if (pt) {
+                out.push_sync(OutputTarget::Passthrough);
+            }
+        }
+        return;
+    }
+
+    std::bitset<KEY_MAX + 1> consumed{};
+    for (const auto& chord : chord_triggers_) {
+        if (chord.len == 0 || chord.rule_idx < 0 ||
+            static_cast<size_t>(chord.rule_idx) >= rules_.size()) {
+            continue;
+        }
+        bool all_held = true;
+        for (uint8_t i = 0; i < chord.len; ++i) {
+            uint16_t k = chord.keys[i];
+            if (k > KEY_MAX || !physical_pressed_.test(k) || consumed.test(k)) {
+                all_held = false;
+                break;
+            }
+        }
+        if (!all_held) {
+            continue;
+        }
+        for (uint8_t i = 0; i < chord.len; ++i) {
+            consumed.set(chord.keys[i]);
+        }
+        const uint16_t completer = chord.keys[chord.len - 1];
+        const auto& rule = rules_[static_cast<size_t>(chord.rule_idx)];
+        if (rule.mode == TriggerMode::Tap) {
+            active_rule_by_trigger_[completer] = kRuleTapSwallow;
+        } else {
+            emit_rule_press(rule, out);
+            active_rule_by_trigger_[completer] = chord.rule_idx;
+        }
+    }
+
+    bool pt_emitted = false;
+    for (size_t c = 0; c <= KEY_MAX; ++c) {
+        if (!physical_pressed_.test(c) || consumed.test(c)) {
+            continue;
+        }
+        const uint16_t code = static_cast<uint16_t>(c);
+        const int32_t rule_idx = single_trigger_lookup_[code];
+        if (rule_idx == kRuleNone) {
+            if (emit_passthrough) {
+                out.push(OutputTarget::Passthrough, EV_KEY, code, 1);
+                pt_emitted = true;
+            }
+            continue;
+        }
+        const auto& rule = rules_[static_cast<size_t>(rule_idx)];
+        if (rule.mode == TriggerMode::Tap) {
+            active_rule_by_trigger_[code] = kRuleTapSwallow;
+        } else {
+            emit_rule_press(rule, out);
+            active_rule_by_trigger_[code] = rule_idx;
+        }
+    }
+    if (pt_emitted) {
+        out.push_sync(OutputTarget::Passthrough);
+    }
 }
 
 void RemapEngine::flush_active(OutputBatch& out) {

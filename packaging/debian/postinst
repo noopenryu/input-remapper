@@ -51,6 +51,16 @@ case "$1" in
         if command -v udevadm >/dev/null 2>&1; then
             udevadm control --reload-rules >/dev/null 2>&1 || \
                 echo "WARNING: udevadm control --reload-rules failed" >&2
+            if [ -d /run/systemd/system ]; then
+                if [ ! -e /sys/class/misc/uinput ] && command -v modprobe >/dev/null 2>&1; then
+                    modprobe uinput >/dev/null 2>&1 || \
+                        echo "WARNING: could not load uinput kernel module" >&2
+                fi
+                if [ -e /sys/class/misc/uinput ]; then
+                    udevadm trigger --settle --subsystem-match=misc --sysname-match=uinput >/dev/null 2>&1 || \
+                        echo "WARNING: udevadm trigger for uinput failed" >&2
+                fi
+            fi
         fi
 
         # Legacy manual-install warning BEFORE any service (re)start (B7):
@@ -92,12 +102,14 @@ case "$1" in
             elif [ -n "$FRESH_INSTALL" ]; then
                 # Fail the install loudly if the daemon cannot start,
                 # instead of reporting success over a dead service (B7).
+                systemctl reset-failed input-remapperd.service >/dev/null 2>&1 || true
                 systemctl enable input-remapperd.service
                 systemctl start input-remapperd.service
             else
                 # Upgrade: restart only if it was running; a deliberately
                 # stopped service stays stopped.
                 if systemctl is-active --quiet input-remapperd.service; then
+                    systemctl reset-failed input-remapperd.service >/dev/null 2>&1 || true
                     systemctl restart input-remapperd.service
                 fi
                 systemctl enable input-remapperd.service >/dev/null 2>&1 || \

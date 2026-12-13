@@ -158,7 +158,11 @@ std::expected<void, std::string> IpcServer::start(const std::string& socket_path
     }
     if (::listen(fd, 16) != 0) {
         int saved = errno;
-        return fail(std::format("listen() failed: {}", std::strerror(saved)));
+        const std::string failed_path = socket_path_;
+        ::unlink(failed_path.c_str());
+        socket_path_.clear();
+        have_socket_inode_ = false;
+        return fail(std::format("listen('{}') failed: {}", failed_path, std::strerror(saved)));
     }
 
     // Record identity so stop() only unlinks *our* socket (H8).
@@ -181,19 +185,21 @@ std::expected<void, std::string> IpcServer::start(const std::string& socket_path
         int saved = errno;
         // Fail closed: an incorrectly-permissioned control socket on a root
         // daemon is not an acceptable degraded mode.
-        ::unlink(socket_path_.c_str());
+        const std::string failed_path = socket_path_;
+        ::unlink(failed_path.c_str());
         socket_path_.clear();
         have_socket_inode_ = false;
-        return fail(std::format("chmod socket '{}' to 0660 failed: {}", socket_path_,
+        return fail(std::format("chmod socket '{}' to 0660 failed: {}", failed_path,
                                 std::strerror(saved)));
     }
     // Verify the effective permissions are exactly 0660 (no group/other surprises).
     if (::stat(socket_path_.c_str(), &st) == 0 && (st.st_mode & 0777) != 0660) {
-        ::unlink(socket_path_.c_str());
+        const std::string failed_path = socket_path_;
+        ::unlink(failed_path.c_str());
         socket_path_.clear();
         have_socket_inode_ = false;
         return fail(std::format("Socket '{}' has unexpected mode {:03o} after chmod",
-                                socket_path_, static_cast<unsigned>(st.st_mode & 0777)));
+                                failed_path, static_cast<unsigned>(st.st_mode & 0777)));
     }
     ::umask(saved_umask);
 
@@ -305,6 +311,7 @@ void IpcServer::handle_client_read(int client_fd,
     }
 
     char buf[4096];
+    bool peer_eof = false;
     for (int chunk = 0; chunk < kMaxRecvChunksPerCall; ++chunk) {
         ssize_t n = ::recv(client_fd, buf, sizeof(buf), 0);
         if (n > 0) {
@@ -316,8 +323,10 @@ void IpcServer::handle_client_read(int client_fd,
             continue;
         }
         if (n == 0) {
-            remove_client(client_fd, on_fd_change);
-            return;
+            // Drain any complete commands already buffered before closing
+            // (handles clients using shutdown(SHUT_WR)) (C3).
+            peer_eof = true;
+            break;
         }
         if (errno == EINTR) {
             continue;
@@ -354,6 +363,9 @@ void IpcServer::handle_client_read(int client_fd,
             remove_client(client_fd, on_fd_change);
             return;
         }
+    }
+    if (peer_eof) {
+        remove_client(client_fd, on_fd_change);
     }
 }
 

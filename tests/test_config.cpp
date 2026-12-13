@@ -279,12 +279,20 @@ TEST_CASE("validate_config range/code/profile checks (M3/M4/H6)", "[config]") {
         base.devices = {dev, dev};
         REQUIRE_FALSE(input_remapper::validate_config(base).has_value());
     }
-    SECTION("single-id profile without name rejected") {
+    SECTION("single-id or whitespace-only-name profile without both IDs rejected") {
         input_remapper::DeviceProfile p;
         p.product_id = 0x0001;
         p.mappings.push_back(input_remapper::MappingRule{{BTN_SIDE}, {KEY_A}, input_remapper::TriggerMode::Hold, ""});
         base.devices = {p};
         REQUIRE_FALSE(input_remapper::validate_config(base).has_value());
+
+        p.name = "   ";
+        base.devices = {p};
+        REQUIRE_FALSE(input_remapper::validate_config(base).has_value());
+
+        p.vendor_id = 0x046d;
+        base.devices = {p};
+        REQUIRE(input_remapper::validate_config(base).has_value());
     }
     SECTION("control/invalid-UTF8 description rejected") {
         std::string bad = "ok";
@@ -325,7 +333,18 @@ TEST_CASE("save_config_atomic ignores planted tmp symlink and preserves mode (H5
     REQUIRE(std::filesystem::exists(cfg_path));
     REQUIRE(std::filesystem::is_symlink(link_path));  // link itself untouched
 
-    // Mode preservation: tightened existing file keeps its mode after save.
+    // Mode preservation: tightened existing file keeps its mode after save,
+    // and exec/special bits are stripped (L1).
+    std::filesystem::permissions(cfg_path, std::filesystem::perms::owner_all |
+                                                std::filesystem::perms::group_read |
+                                                std::filesystem::perms::group_exec);
+    REQUIRE(input_remapper::save_config_atomic(cfg_path, cfg).has_value());
+    auto stripped_mode = std::filesystem::status(cfg_path).permissions();
+    REQUIRE((stripped_mode & std::filesystem::perms::owner_exec) == std::filesystem::perms::none);
+    REQUIRE((stripped_mode & std::filesystem::perms::group_exec) == std::filesystem::perms::none);
+    REQUIRE((stripped_mode & std::filesystem::perms::owner_read) != std::filesystem::perms::none);
+    REQUIRE((stripped_mode & std::filesystem::perms::owner_write) != std::filesystem::perms::none);
+
     std::filesystem::permissions(cfg_path, std::filesystem::perms::owner_read |
                                                 std::filesystem::perms::owner_write);
     REQUIRE(input_remapper::save_config_atomic(cfg_path, cfg).has_value());

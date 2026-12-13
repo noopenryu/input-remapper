@@ -155,16 +155,29 @@ std::expected<int, std::string> IpcClient::connect_socket(const std::string& pat
             return std::unexpected(
                 std::format("Cannot connect to daemon at '{}': {}", path, std::strerror(errno)));
         }
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(0, timeout_ms));
         pollfd pfd{fd.get(), POLLOUT, 0};
-        int pr = ::poll(&pfd, 1, timeout_ms);
+        int pr = 0;
+        while (true) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       deadline - std::chrono::steady_clock::now())
+                                       .count();
+            if (remaining <= 0) {
+                return std::unexpected(
+                    std::format("Cannot connect to daemon at '{}': timed out after {} ms", path, timeout_ms));
+            }
+            pr = ::poll(&pfd, 1, static_cast<int>(std::min<int64_t>(remaining, 3600000)));
+            if (pr < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
         if (pr == 0) {
             return std::unexpected(
                 std::format("Cannot connect to daemon at '{}': timed out after {} ms", path, timeout_ms));
         }
         if (pr < 0) {
-            if (errno == EINTR) {
-                return std::unexpected("Connect interrupted");
-            }
             return std::unexpected(
                 std::format("Cannot connect to daemon at '{}': {}", path, std::strerror(errno)));
         }
@@ -400,7 +413,19 @@ std::expected<void, std::string> IpcClient::StreamSession::start_stream(
         std::string hs;
         char ch = 0;
         bool got_line = false;
-        while (std::chrono::steady_clock::now() < hs_deadline) {
+        while (true) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       hs_deadline - std::chrono::steady_clock::now())
+                                       .count();
+            if (remaining <= 0) {
+                break;
+            }
+            timeval tv{};
+            tv.tv_sec = static_cast<time_t>(remaining / 1000);
+            tv.tv_usec = static_cast<suseconds_t>((remaining % 1000) * 1000);
+            if (::setsockopt(sock_fd.get(), SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+                break;
+            }
             ssize_t n = ::recv(sock_fd.get(), &ch, 1, 0);
             if (n == 1) {
                 if (ch == '\n') { got_line = true; break; }
@@ -414,6 +439,9 @@ std::expected<void, std::string> IpcClient::StreamSession::start_stream(
         }
         if (!got_line) {
             return std::unexpected("Daemon did not acknowledge stream start");
+        }
+        if (!hs.empty() && hs.back() == '\r') {
+            hs.pop_back();
         }
         if (hs.starts_with("ERR ")) {
             std::string err = hs.substr(4);

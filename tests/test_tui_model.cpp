@@ -226,9 +226,17 @@ TEST_CASE("Live device and settings draft validators", "[tui][val]") {
     auto padded = input_remapper::validate_device_draft("  Mouse  ", "0x046d", "");
     REQUIRE(padded.valid);
     REQUIRE(padded.name == "Mouse");
-    auto spaces_only = input_remapper::validate_device_draft("   ", "0x046d", "");
-    REQUIRE(spaces_only.valid);
-    REQUIRE(spaces_only.name.empty());
+    // Nameless / whitespace-only name with only one ID must match validate_config() (M1).
+    REQUIRE_FALSE(input_remapper::validate_device_draft("   ", "0x046d", "").valid);
+    auto spaces_both_ids = input_remapper::validate_device_draft("   ", "0x046d", "0xb034");
+    REQUIRE(spaces_both_ids.valid);
+    REQUIRE(spaces_both_ids.name.empty());
+
+    // Control characters and overlong names are rejected to match validate_config() (M1).
+    std::string with_ctrl = "Mouse";
+    with_ctrl.push_back('\x1b');
+    REQUIRE_FALSE(input_remapper::validate_device_draft(with_ctrl, "", "").valid);
+    REQUIRE_FALSE(input_remapper::validate_device_draft(std::string(257, 'a'), "", "").valid);
 
     REQUIRE_FALSE(input_remapper::validate_settings_draft("").has_value());
     REQUIRE_FALSE(input_remapper::validate_settings_draft("-5").has_value());

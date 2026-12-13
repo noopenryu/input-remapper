@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <format>
 #include <linux/input.h>
+#include <string_view>
 #include <unistd.h>
 #include <utility>
 
@@ -101,11 +102,17 @@ std::expected<UinputDevice, std::string> UinputDevice::create_passthrough(const 
     copy_event_codes(raw, tmpl, EV_LED, LED_MAX);
     copy_event_codes(raw, tmpl, EV_SW, SW_MAX);
     copy_event_codes(raw, tmpl, EV_REP, REP_MAX);
-    // Force-feedback / power / sound capabilities must survive the
-    // passthrough or rumble and special keys are lost through the daemon (M21).
-    copy_event_codes(raw, tmpl, EV_FF, FF_MAX);
+    // Power / sound capabilities survive passthrough; EV_FF is intentionally
+    // omitted because uinput UI_DEV_CREATE rejects EV_FF with -EINVAL when
+    // ff_effects_max is 0 (and FF forwarding is unsupported, per docs) (C1).
     copy_event_codes(raw, tmpl, EV_PWR, KEY_MAX);
     copy_event_codes(raw, tmpl, EV_SND, SND_MAX);
+
+    for (unsigned int prop = 0; prop <= INPUT_PROP_MAX; ++prop) {
+        if (libevdev_has_property(raw, prop)) {
+            libevdev_enable_property(tmpl, prop);
+        }
+    }
 
     libevdev_uinput* uidev = nullptr;
     int rc = libevdev_uinput_create_from_device(tmpl, LIBEVDEV_UINPUT_OPEN_MANAGED, &uidev);
@@ -137,14 +144,20 @@ std::expected<UinputDevice, std::string> UinputDevice::create_virtual_keyboard()
     libevdev_enable_event_type(tmpl, EV_SYN);
     libevdev_enable_event_type(tmpl, EV_KEY);
 
-    for (unsigned int code = KEY_RESERVED; code <= KEY_MAX; ++code) {
-        // Enable every named code (incl. KEY_RESERVED and the BTN_MISC range)
-        // so no config-legal output is routed to a device lacking it (M20).
-        // Routing still sends BTN_* outputs to the virtual mouse; having the
-        // capabilities here too is harmless.
-        if (libevdev_event_code_get_name(EV_KEY, code) != nullptr) {
+    for (unsigned int code = KEY_RESERVED + 1; code <= KEY_MAX; ++code) {
+        // Enable only KEY_* codes so udev/libinput classifies this device
+        // purely as a keyboard without bogus mouse/touchpad/gamepad BTN_* bits (C2).
+        const char* name = libevdev_event_code_get_name(EV_KEY, code);
+        if (name != nullptr && std::string_view(name).starts_with("KEY_")) {
             libevdev_enable_event_code(tmpl, EV_KEY, code, nullptr);
         }
+    }
+
+    // Enable EV_LED so compositor LED updates reach event_fd() for mirroring
+    // to physical keyboards (C2/M21).
+    libevdev_enable_event_type(tmpl, EV_LED);
+    for (unsigned int led : {LED_NUML, LED_CAPSL, LED_SCROLLL, LED_COMPOSE, LED_KANA}) {
+        libevdev_enable_event_code(tmpl, EV_LED, led, nullptr);
     }
 
     libevdev_uinput* uidev = nullptr;

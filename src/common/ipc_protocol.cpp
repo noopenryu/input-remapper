@@ -68,14 +68,23 @@ std::string_view trim_spaces(std::string_view sv) {
 std::string sanitize_field(std::string_view text) {
     std::string out;
     out.reserve(text.size());
-    for (char ch : text) {
-        unsigned char c = static_cast<unsigned char>(ch);
+    for (size_t i = 0; i < text.size(); ++i) {
+        unsigned char c = static_cast<unsigned char>(text[i]);
         // Tab/CR/LF would break framing; other C0/C1 controls and DEL (incl.
-        // ESC) enable terminal/log injection and must not reach the wire (M10).
+        // ESC and UTF-8 2-byte C1 sequences U+0080..U+009F) enable terminal/log
+        // injection and must not reach the wire (M10).
         if (c < 0x20 || c == 0x7f) {
             out.push_back(' ');
+        } else if (c == 0xC2 && i + 1 < text.size()) {
+            unsigned char next = static_cast<unsigned char>(text[i + 1]);
+            if (next >= 0x80 && next <= 0x9F) {
+                out.push_back(' ');
+                ++i;
+            } else {
+                out.push_back(text[i]);
+            }
         } else {
-            out.push_back(ch);
+            out.push_back(text[i]);
         }
     }
     return out;
