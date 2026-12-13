@@ -42,6 +42,16 @@ done
 COMMAND="${1:-test}"
 [[ $# -ge 1 ]] && shift || true
 
+case "${COMMAND}" in
+    test|test-all|build|smoke|deb|verify|shell) ;;
+    help) usage; exit 0 ;;
+    *)
+        echo "Error: Unknown command: ${COMMAND}" >&2
+        usage >&2
+        exit 2
+        ;;
+esac
+
 command -v docker >/dev/null 2>&1 || { echo "Error: docker not found in PATH" >&2; exit 1; }
 docker compose version >/dev/null 2>&1 || { echo "Error: 'docker compose' plugin not available" >&2; exit 1; }
 

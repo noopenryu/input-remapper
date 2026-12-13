@@ -7,10 +7,10 @@
 #   * no `network_mode: host` / `pid: host` / `ipc: host`
 #   * no bind mounts of /run, /etc/input-remapper, /dev, docker.sock,
 #     or the host systemd/run directories
-#   * no host build/ directory: the source is mounted READ-ONLY and the
-#     whole /src/build tree is shadowed by a named Docker volume, so a
-#     host CMakeCache can never be reused and the host build/ tree is
-#     never written.
+#   * no host build/ directory: the source is mounted READ-ONLY at /src and the
+#     build tree lives in a named Docker volume at /build (outside /src, so
+#     no host build/ directory is required or written and any host CMakeCache
+#     is ignored).
 #
 # The host's running input-remapperd (systemd service, socket
 # /run/input-remapper/daemon.sock) is therefore unreachable from here:
@@ -46,12 +46,13 @@ services:
       TMPDIR: /tmp
       # Marks in-container execution so scripts/build-deb.sh refuses host runs.
       INPUT_REMAPPER_IN_CONTAINER: "1"
+      INPUT_REMAPPER_BUILD_DIR: /build
 
     volumes:
       # Source: read-only. Host tree cannot be modified by a test run.
       - ./:/src:ro
-      # Build tree: named volume shadows host build/ entirely.
-      - input_remapper_build:/src/build
+      # Build tree: named volume at /build (outside read-only /src).
+      - input_remapper_build:/build
 
 volumes:
   # No fixed `name:`: Compose derives it from the project (clone) name, so

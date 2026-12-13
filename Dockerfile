@@ -62,15 +62,17 @@ WORKDIR /src
 # so a host CMakeCache (which embeds host paths) can never leak in.
 COPY . /src
 
-# /src/build is the (shadowed, in compose, by a named volume) build area.
+# /build is the build area (mounted as a named volume in compose), kept outside
+# /src so bind-mounting ./:/src:ro works even when no host build/ exists.
 # /out is only an optional, explicit .deb export point when a caller
 # bind-mounts a host directory there (scripts/docker.sh deb).
 RUN chmod +x /src/docker/entrypoint.sh /src/scripts/build-deb.sh \
- && mkdir -p /src/build /out \
- && chown -R builder:builder /src /out
+ && mkdir -p /build /out \
+ && chown -R builder:builder /src /build /out
 
 USER builder
 ENV HOME=/tmp/builder-home
+ENV INPUT_REMAPPER_BUILD_DIR=/build
 
 ENTRYPOINT ["/src/docker/entrypoint.sh"]
 CMD ["test", "release"]

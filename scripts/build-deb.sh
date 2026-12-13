@@ -81,9 +81,16 @@ done
 mkdir -p "${OUTPUT_DIR}"
 OUTPUT_DIR="$(cd "${OUTPUT_DIR}" && pwd)"
 
-BUILD_DIR="${REPO_ROOT}/build/deb"
+BUILD_ROOT="${INPUT_REMAPPER_BUILD_DIR:-${REPO_ROOT}/build}"
+BUILD_DIR="${BUILD_ROOT%/}/deb"
 if [[ "${CLEAN}" == true ]]; then
     rm -rf "${BUILD_DIR}"
+elif [[ -f "${BUILD_DIR}/CMakeCache.txt" ]]; then
+    cached_dir="$(grep -m1 '^CMAKE_CACHEFILE_DIR:INTERNAL=' "${BUILD_DIR}/CMakeCache.txt" | cut -d= -f2- || true)"
+    if [[ -n "${cached_dir}" && "${cached_dir}" != "${BUILD_DIR}" ]]; then
+        echo "==> Cleaning relocated build dir ${BUILD_DIR} (cached for ${cached_dir})"
+        rm -rf "${BUILD_DIR}"
+    fi
 fi
 
 echo "==> Configuring CMake (Release, /usr, revision=${REVISION})"

@@ -5,6 +5,9 @@
 set -euo pipefail
 
 SRC="${INPUT_REMAPPER_SRC:-/src}"
+BUILD_ROOT="${INPUT_REMAPPER_BUILD_DIR:-/build}"
+BUILD_ROOT="${BUILD_ROOT%/}"
+export INPUT_REMAPPER_BUILD_DIR="${BUILD_ROOT}"
 cd "${SRC}"
 
 usage() {
@@ -33,8 +36,8 @@ assert_isolation() {
     echo "==> isolation check OK: no /dev/uinput, no /dev/input/event*, no host daemon socket"
 }
 
-if [[ ! -w /src/build ]]; then
-    echo "ERROR: /src/build is not writable by uid=$(id -u)." >&2
+if [[ ! -w "${BUILD_ROOT}" ]]; then
+    echo "ERROR: ${BUILD_ROOT} is not writable by uid=$(id -u)." >&2
     echo "       The build volume was likely created with wrong ownership." >&2
     echo "       Fix: docker compose down -v   # then re-run (recreates the build volume)" >&2
     exit 3
@@ -47,24 +50,40 @@ if [[ "${1:-test}" != "deb" ]]; then
     [[ "${preset}" == "debug" || "${preset}" == "release" ]] || { echo "Unknown preset: ${preset}" >&2; exit 2; }
 fi
 
-do_test() {
-    local p="$1"
-    echo "==> Configuring (${p})"
-    cmake --preset "${p}"
-    echo "==> Building (${p})"
-    cmake --build --preset "${p}" --parallel
-    echo "==> Testing (${p})"
-    ctest --preset "${p}" --output-on-failure
+clean_if_relocated() {
+    local dir="$1"
+    local cache="${dir}/CMakeCache.txt"
+    if [[ -f "${cache}" ]]; then
+        local cached_dir
+        cached_dir="$(grep -m1 '^CMAKE_CACHEFILE_DIR:INTERNAL=' "${cache}" | cut -d= -f2- || true)"
+        if [[ -n "${cached_dir}" && "${cached_dir}" != "${dir}" ]]; then
+            echo "==> Cleaning relocated build dir ${dir} (cached for ${cached_dir})"
+            rm -rf "${dir}"
+        fi
+    fi
 }
 
 do_build() {
-    cmake --preset "$1"
-    cmake --build --preset "$1" --parallel
+    local p="$1"
+    local dir="${BUILD_ROOT}/${p}"
+    clean_if_relocated "${dir}"
+    echo "==> Configuring (${p})"
+    cmake --preset "${p}" -B "${dir}"
+    echo "==> Building (${p})"
+    cmake --build "${dir}" --parallel
+}
+
+do_test() {
+    local p="$1"
+    local dir="${BUILD_ROOT}/${p}"
+    do_build "${p}"
+    echo "==> Testing (${p})"
+    ctest --test-dir "${dir}" --output-on-failure
 }
 
 do_smoke() {
     local p="$1"
-    local bin="build/${p}"
+    local bin="${BUILD_ROOT}/${p}"
     # Always rebuild: smoke must never test stale binaries from the volume (B3).
     do_build "${p}"
     echo "==> ${bin}/input-remapperd --help"
@@ -113,9 +132,9 @@ do_smoke() {
 do_deb() {
     # Reuse the project's own packaging script; everything (configure,
     # build, ctest, cpack, dpkg-deb checks) runs in-container. Its
-    # build dir is /src/build/deb, i.e. the named volume under compose.
+    # build dir is ${BUILD_ROOT}/deb, i.e. the named volume under compose.
     # Extra args (e.g. --revision 2) are forwarded to build-deb.sh (B5).
-    local out="/src/build/deb-out"
+    local out="${BUILD_ROOT}/deb-out"
     mkdir -p "${out}"
     "${SRC}/scripts/build-deb.sh" --output-dir "${out}" --clean "$@"
     if [[ -d /out && -w /out ]]; then
