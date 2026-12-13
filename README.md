@@ -21,8 +21,8 @@ Remap any mouse button or key to a key or combination, per device:
 ## Quick start
 
 ```bash
-./scripts/docker.sh deb                                    # builds dist/input-remapper_<version>-<rev>_<arch>.deb
-sudo apt install ./dist/input-remapper_*.deb
+./scripts/docker.sh deb                                    # builds dist/input-remapper-cpp_<version>-<rev>_<arch>.deb
+sudo apt install ./dist/input-remapper-cpp_*.deb
 sudo usermod -aG input "$USER"                            # then log out/in
 input-remapper                                               # open the TUI
 ```

@@ -138,7 +138,7 @@ do_deb() {
     mkdir -p "${out}"
     "${SRC}/scripts/build-deb.sh" --output-dir "${out}" --clean "$@"
 
-    local deb_files=("${out}"/input-remapper_*.deb)
+    local deb_files=("${out}"/input-remapper-cpp_*.deb)
     local deb_file="${deb_files[0]}"
     if [[ ${#deb_files[@]} -ne 1 || ! -f "${deb_file}" ]]; then
         echo "DEB CHECK FAILURE: expected 1 .deb in ${out}, found ${#deb_files[@]}" >&2
@@ -150,6 +150,17 @@ do_deb() {
     _DEB_CTRL_DIR="${ctrl_dir}"
     trap 'rm -rf -- "${_DEB_CTRL_DIR:-}"' EXIT
     dpkg-deb --control "${deb_file}" "${ctrl_dir}"
+
+    if ! grep -qx 'Package: input-remapper-cpp' "${ctrl_dir}/control"; then
+        echo "DEB CHECK FAILURE: expected 'Package: input-remapper-cpp' in control file" >&2
+        cat "${ctrl_dir}/control" >&2
+        exit 1
+    fi
+    if ! grep -qE '^Conflicts:([[:space:]]+|.*, *)input-remapper($|[[:space:],(])' "${ctrl_dir}/control"; then
+        echo "DEB CHECK FAILURE: expected 'Conflicts: input-remapper' in control file" >&2
+        cat "${ctrl_dir}/control" >&2
+        exit 1
+    fi
 
     local script
     for script in postinst prerm postrm; do

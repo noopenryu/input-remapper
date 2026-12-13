@@ -7,10 +7,12 @@
 Build it (Docker, no host toolchain needed — see [development.md](development.md)):
 
 ```bash
-./scripts/docker.sh deb                         # writes dist/input-remapper_*.deb
-sudo apt install ./dist/input-remapper_*.deb
+./scripts/docker.sh deb                         # writes dist/input-remapper-cpp_*.deb
+sudo apt install ./dist/input-remapper-cpp_*.deb
 sudo usermod -aG input "$USER"
 ```
+
+The package is named `input-remapper-cpp` (so `apt upgrade` never replaces it with Ubuntu's unrelated `input-remapper` package) and declares `Conflicts: input-remapper` — installing it over an earlier local `input-remapper` `.deb` replaces the old package while preserving `/etc/input-remapper/config.yaml`.
 
 The package seeds `/etc/input-remapper/config.yaml` from the example (only on fresh install if absent, `root:input` `2775`/`664`; existing admin permissions are left untouched on upgrade), creates the unprivileged `input-remapper` service user, reloads and triggers udev for `/dev/uinput`, and enables/starts `input-remapperd`. The daemon runs as that user with `SupplementaryGroups=input` — not as root.
 
@@ -21,7 +23,7 @@ The package seeds `/etc/input-remapper/config.yaml` from the example (only on fr
 > ```bash
 > sudo systemctl disable --now mouse-remapd
 > sudo apt remove ubuntu-mouse-remap
-> sudo apt install ./dist/input-remapper_*.deb
+> sudo apt install ./dist/input-remapper-cpp_*.deb
 > ```
 
 ## Manual (from source)
@@ -61,7 +63,7 @@ input-remapper            # TUI; see usage.md
 
 | | Update | Uninstall |
 |---|---|---|
-| `.deb` | `sudo apt install ./dist/input-remapper_*.deb` | `sudo apt remove input-remapper` (keeps config) / `apt purge` (removes it) |
+| `.deb` | `sudo apt install ./dist/input-remapper-cpp_*.deb` | `sudo apt remove input-remapper-cpp` (keeps config) / `apt purge` (removes it) |
 | Manual | rebuild, reinstall, `sudo systemctl restart input-remapperd` | below |
 
 Manual uninstall:

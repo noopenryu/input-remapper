@@ -13,7 +13,7 @@ usage() {
     cat <<'EOF'
 Usage: build-deb.sh [options]
 
-Build a Debian (.deb) package for input-remapper.
+Build a Debian (.deb) package for input-remapper (package name: input-remapper-cpp).
 
 Options:
   --output-dir <dir>   Output directory for the .deb package (default: dist)
@@ -119,7 +119,7 @@ fi
 echo "==> Creating .deb package in ${OUTPUT_DIR}"
 # Clean stale artifacts so the directory holds exactly the new package and
 # selection below is deterministic (not newest-mtime guessing) (B4).
-rm -f "${OUTPUT_DIR}"/input-remapper_*.deb
+rm -f "${OUTPUT_DIR}"/input-remapper-cpp_*.deb
 cpack --config "${BUILD_DIR}/CPackConfig.cmake" -G DEB -B "${OUTPUT_DIR}"
 
 # CPack names the file deterministically; select exactly that file (B4).
@@ -128,7 +128,7 @@ DEB_FILE=""
 if [[ -n "${EXPECTED_NAME}" && -f "${OUTPUT_DIR}/${EXPECTED_NAME}.deb" ]]; then
     DEB_FILE="${OUTPUT_DIR}/${EXPECTED_NAME}.deb"
 else
-    DEB_FILE="$(ls -t "${OUTPUT_DIR}"/input-remapper_*.deb 2>/dev/null | head -n 1 || true)"
+    DEB_FILE="$(ls -t "${OUTPUT_DIR}"/input-remapper-cpp_*.deb 2>/dev/null | head -n 1 || true)"
 fi
 if [[ -z "${DEB_FILE}" ]]; then
     echo "Error: No .deb package found in ${OUTPUT_DIR}" >&2

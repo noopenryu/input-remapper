@@ -211,7 +211,9 @@ install(FILES config/example.yaml
 set(INPUT_REMAPPER_DEB_REVISION "1" CACHE STRING "Debian package revision")
 
 set(CPACK_GENERATOR "DEB")
-set(CPACK_PACKAGE_NAME "input-remapper")
+# Distinct from Ubuntu's unrelated Python/GTK `input-remapper` package so
+# `apt upgrade` never replaces our local package with Ubuntu's.
+set(CPACK_PACKAGE_NAME "input-remapper-cpp")
 set(CPACK_PACKAGE_VENDOR "input-remapper")
 set(CPACK_PACKAGE_VERSION "${PROJECT_VERSION}")
 set(CPACK_PACKAGE_CONTACT "noopenryu <noopenryu@users.noreply.github.com>")
@@ -231,6 +233,7 @@ set(CPACK_DEBIAN_PACKAGE_SECTION "utils")
 set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
 set(CPACK_DEBIAN_PACKAGE_SHLIBDEPS ON)
 set(CPACK_DEBIAN_PACKAGE_DEPENDS "systemd, udev, procps")
+set(CPACK_DEBIAN_PACKAGE_CONFLICTS "input-remapper")
 set(CPACK_DEBIAN_PACKAGE_CONTROL_EXTRA
     "${CMAKE_CURRENT_SOURCE_DIR}/packaging/debian/postinst;${CMAKE_CURRENT_SOURCE_DIR}/packaging/debian/prerm;${CMAKE_CURRENT_SOURCE_DIR}/packaging/debian/postrm"
 )
